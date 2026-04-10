@@ -31,6 +31,7 @@ type Hub struct {
 	historyByRoom map[string][]Envelope
 	upgrader      websocket.Upgrader
 	sequencer     EventSequencer
+	onSignal      func(roomCode, fromGuestID, typ string, payload map[string]any)
 	onDisconnect  func(roomCode, guestID string)
 }
 
@@ -51,12 +52,17 @@ const (
 	maxMessageSize = 1 << 20
 )
 
-func NewHub(sequencer EventSequencer, onDisconnect func(roomCode, guestID string)) *Hub {
+func NewHub(
+	sequencer EventSequencer,
+	onDisconnect func(roomCode, guestID string),
+	onSignal func(roomCode, fromGuestID, typ string, payload map[string]any),
+) *Hub {
 	return &Hub{
 		byRoom:        map[string]map[string]*Client{},
 		historyByRoom: map[string][]Envelope{},
 		sequencer:     sequencer,
 		onDisconnect:  onDisconnect,
+		onSignal:      onSignal,
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  1024,
 			WriteBufferSize: 1024,
@@ -212,6 +218,10 @@ func (c *Client) handleIncoming(env Envelope) {
 	case "signal.offer", "signal.answer", "signal.ice":
 		target, ok := env.Payload["target_guest_id"].(string)
 		if !ok || target == "" {
+			return
+		}
+		if target == "sfu" && c.hub.onSignal != nil {
+			c.hub.onSignal(c.roomCode, c.guestID, env.Type, env.Payload)
 			return
 		}
 		env.RoomCode = c.roomCode

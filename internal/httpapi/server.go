@@ -12,6 +12,7 @@ import (
 
 	"github.com/fimstrims/fimstrims/internal/auth"
 	"github.com/fimstrims/fimstrims/internal/config"
+	"github.com/fimstrims/fimstrims/internal/media"
 	"github.com/fimstrims/fimstrims/internal/presence"
 	"github.com/fimstrims/fimstrims/internal/realtime"
 	"github.com/fimstrims/fimstrims/internal/room"
@@ -21,6 +22,7 @@ import (
 	"github.com/go-chi/cors"
 	"github.com/go-chi/render"
 	"github.com/google/uuid"
+	"github.com/pion/webrtc/v4"
 )
 
 type Server struct {
@@ -29,6 +31,7 @@ type Server struct {
 	rooms      *room.Manager
 	verifier   *auth.ServicePasswordVerifier
 	hub        *realtime.Hub
+	media      *media.SFU
 	presence   *presence.Service
 	uploads    *uploads.Service
 	discMu     sync.Mutex
@@ -37,6 +40,14 @@ type Server struct {
 
 func NewServer(cfg config.Config, st *store.Store, rm *room.Manager, ps *presence.Service, up *uploads.Service) *Server {
 	s := &Server{cfg: cfg, store: st, rooms: rm, verifier: auth.NewServicePasswordVerifier(cfg.ServicePasswordHash, cfg.ServicePasswordRaw), presence: ps, uploads: up, discTimers: map[string]*time.Timer{}}
+	s.media = media.NewSFU(func(roomCode, guestID, typ string, payload map[string]any) {
+		s.hub.SendTo(roomCode, guestID, realtime.Envelope{
+			Type:     typ,
+			RoomCode: roomCode,
+			GuestID:  "sfu",
+			Payload:  payload,
+		})
+	})
 	s.hub = realtime.NewHub(rm, func(roomCode, guestID string) {
 		_, _, err := rm.MarkDisconnected(roomCode, guestID)
 		if err != nil {
@@ -52,6 +63,7 @@ func NewServer(cfg config.Config, st *store.Store, rm *room.Manager, ps *presenc
 			if err != nil {
 				return
 			}
+			s.media.RemovePeer(roomCode, guestID)
 			s.hub.Broadcast(context.Background(), roomCode, realtime.Envelope{
 				Type:     "room.member.left",
 				RoomCode: roomCode,
@@ -72,8 +84,70 @@ func NewServer(cfg config.Config, st *store.Store, rm *room.Manager, ps *presenc
 			}
 		})
 		s.discMu.Unlock()
+	}, func(roomCode, fromGuestID, typ string, payload map[string]any) {
+		s.handleSFUSignal(roomCode, fromGuestID, typ, payload)
 	})
 	return s
+}
+
+func (s *Server) handleSFUSignal(roomCode, fromGuestID, typ string, payload map[string]any) {
+	switch typ {
+	case "signal.offer":
+		rawSDP, ok := payload["sdp"]
+		if !ok {
+			return
+		}
+		desc, err := decodeSessionDescription(rawSDP)
+		if err != nil {
+			return
+		}
+		answer, err := s.media.HandleOffer(roomCode, fromGuestID, desc)
+		if err != nil {
+			return
+		}
+		s.hub.SendTo(roomCode, fromGuestID, realtime.Envelope{
+			Type:     "signal.answer",
+			RoomCode: roomCode,
+			GuestID:  "sfu",
+			Payload:  map[string]any{"sdp": answer},
+		})
+	case "signal.answer":
+		rawSDP, ok := payload["sdp"]
+		if !ok {
+			return
+		}
+		desc, err := decodeSessionDescription(rawSDP)
+		if err != nil {
+			return
+		}
+		_ = s.media.HandleAnswer(roomCode, fromGuestID, desc)
+	case "signal.ice":
+		raw, ok := payload["candidate"]
+		if !ok {
+			return
+		}
+		b, err := json.Marshal(raw)
+		if err != nil {
+			return
+		}
+		var c webrtc.ICECandidateInit
+		if err := json.Unmarshal(b, &c); err != nil {
+			return
+		}
+		_ = s.media.AddICECandidate(roomCode, fromGuestID, c)
+	}
+}
+
+func decodeSessionDescription(raw any) (webrtc.SessionDescription, error) {
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return webrtc.SessionDescription{}, err
+	}
+	var d webrtc.SessionDescription
+	if err := json.Unmarshal(b, &d); err != nil {
+		return webrtc.SessionDescription{}, err
+	}
+	return d, nil
 }
 
 func (s *Server) Router() http.Handler {
@@ -189,11 +263,13 @@ func (s *Server) leaveRoom(w http.ResponseWriter, r *http.Request) {
 	}
 	if isEmpty {
 		_ = s.store.CloseRoom(r.Context(), roomState.ID)
+		s.media.RemovePeer(code, claims.GuestID)
 		s.hub.Broadcast(r.Context(), code, realtime.Envelope{Type: "room.closed", RoomCode: code})
 		s.hub.CloseRoom(code)
 		render.JSON(w, r, map[string]any{"closed": true})
 		return
 	}
+	s.media.RemovePeer(code, claims.GuestID)
 	if wasHost {
 		s.hub.Broadcast(r.Context(), code, realtime.Envelope{Type: "room.host.changed", RoomCode: code, Payload: map[string]any{"host_guest_id": roomState.HostGuestID}})
 	}
@@ -216,6 +292,9 @@ func (s *Server) closeRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.store.CloseRoom(r.Context(), roomState.ID)
+	for _, m := range roomState.Members {
+		s.media.RemovePeer(code, m.GuestID)
+	}
 	s.hub.Broadcast(r.Context(), code, realtime.Envelope{Type: "room.closing", RoomCode: code})
 	s.hub.CloseRoom(code)
 	render.JSON(w, r, map[string]any{"ok": true})

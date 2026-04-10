@@ -2,7 +2,7 @@
 import { useNavigate, useParams } from "react-router-dom";
 import { Camera, Copy, Mic, MicOff, MonitorUp, Power, KeyRound } from "lucide-react";
 import { closeRoom, leaveRoom, presign, roomPassword as fetchRoomPassword, roomState } from "../lib/api";
-import { MeshRTC } from "../lib/webrtc";
+import { SFURTC } from "../lib/sfu";
 import { ReliableWS } from "../lib/ws";
 
 type Member = {
@@ -40,7 +40,7 @@ export function RoomPage() {
   const [volumes, setVolumes] = useState<Record<string, number>>({});
 
   const wsRef = useRef<ReliableWS | null>(null);
-  const rtcRef = useRef<MeshRTC | null>(null);
+  const rtcRef = useRef<SFURTC | null>(null);
   const remoteStreams = useRef<Map<string, MediaStream>>(new Map());
   const audioCtxRef = useRef<AudioContext | null>(null);
   const gainRef = useRef<Map<string, GainNode>>(new Map());
@@ -72,9 +72,6 @@ export function RoomPage() {
       onMessage: (msg) => {
         if (msg.type === "room.member.joined" && msg.guest_id) {
           setMembers((prev) => [...prev, { guestID: msg.guest_id!, displayName: String(msg.payload?.display_name || "Guest"), joinOrder: Number(msg.payload?.join_order || prev.length + 1) }]);
-          if (msg.guest_id !== myGuestID) {
-            void rtcRef.current?.ensurePeer(msg.guest_id, true);
-          }
         }
         if (msg.type === "room.host.changed") {
           setHostGuestID(String(msg.payload?.host_guest_id || ""));
@@ -86,13 +83,19 @@ export function RoomPage() {
           setMessages((prev) => [...prev, { id: crypto.randomUUID(), guest: msg.guest_id || "", text: String(msg.payload?.text || ""), image: msg.payload?.image_url as string | undefined }]);
         }
         if (msg.type === "signal.offer") {
-          void rtcRef.current?.onOffer(msg.guest_id || "", msg.payload?.sdp as RTCSessionDescriptionInit);
+          if ((msg.guest_id || "") === "sfu") {
+            void rtcRef.current?.onOffer(msg.payload?.sdp as RTCSessionDescriptionInit);
+          }
         }
         if (msg.type === "signal.answer") {
-          void rtcRef.current?.onAnswer(msg.guest_id || "", msg.payload?.sdp as RTCSessionDescriptionInit);
+          if ((msg.guest_id || "") === "sfu") {
+            void rtcRef.current?.onAnswer(msg.payload?.sdp as RTCSessionDescriptionInit);
+          }
         }
         if (msg.type === "signal.ice") {
-          void rtcRef.current?.onIce(msg.guest_id || "", msg.payload?.candidate as RTCIceCandidateInit);
+          if ((msg.guest_id || "") === "sfu") {
+            void rtcRef.current?.onIce(msg.payload?.candidate as RTCIceCandidateInit);
+          }
         }
         if (msg.type === "room.closed" || msg.type === "room.closing") {
           navigate("/");
@@ -102,7 +105,7 @@ export function RoomPage() {
     ws.connect();
     wsRef.current = ws;
 
-    const rtc = new MeshRTC(ws, myGuestID, (guestId, stream) => {
+    const rtc = new SFURTC(ws, (guestId, stream) => {
       remoteStreams.current.set(guestId, stream);
       if (!audioCtxRef.current) {
         audioCtxRef.current = new AudioContext();
