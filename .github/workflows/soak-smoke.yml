@@ -1,0 +1,69 @@
+name: soak-smoke
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "internal/**"
+      - "cmd/**"
+      - "tools/soak/**"
+      - "docker-compose.yml"
+      - "deploy/**"
+      - ".github/workflows/soak-smoke.yml"
+
+jobs:
+  soak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Prepare env
+        run: cp .env.example .env
+
+      - name: Start infra
+        run: docker compose up -d postgres redis minio
+
+      - name: Wait postgres
+        run: |
+          for i in {1..30}; do
+            docker compose exec -T postgres pg_isready -U postgres && exit 0
+            sleep 2
+          done
+          exit 1
+
+      - name: Run migrations
+        run: docker compose exec -T postgres psql -U postgres -d fimstrims -f /migrations/0001_init.sql
+
+      - name: Build and run API
+        run: |
+          go build -o fimstrims-api ./cmd/api
+          nohup ./fimstrims-api > api.log 2>&1 &
+          sleep 3
+          curl -f http://localhost:8080/healthz
+
+      - name: Run ws simulator
+        run: go run ./tools/soak/ws_room_sim -base http://localhost:8080 -clients 5 -duration 90s
+
+      - name: Sample metrics
+        run: go run ./tools/soak/metrics_sampler -base http://localhost:8080 -duration 35s -interval 5s > soak_metrics.json
+
+      - name: Assert thresholds
+        run: go run ./tools/soak/assert_metrics -file soak_metrics.json -min-resumes 1 -min-replay-events 1 -max-replay-gap 500
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-artifacts
+          path: |
+            api.log
+            soak_metrics.json
+
+      - name: Shutdown
+        if: always()
+        run: docker compose down -v

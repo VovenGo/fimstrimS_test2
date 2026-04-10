@@ -17,3 +17,9 @@ go run ./tools/soak/ws_room_sim -base http://localhost:8080 -clients 10 -duratio
 ```
 
 This creates one room, joins N clients, keeps WS heartbeats alive, and periodically reconnects clients to stress resume/replay paths.
+
+Threshold check:
+
+```bash
+go run ./tools/soak/assert_metrics -file soak_metrics.json -min-resumes 1 -min-replay-events 1 -max-replay-gap 500
+```
