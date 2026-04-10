@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+п»їimport { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { Camera, Copy, Mic, MicOff, MonitorUp, Power, KeyRound } from "lucide-react";
-import { closeRoom, leaveRoom, presign, roomState } from "../lib/api";
+import { closeRoom, leaveRoom, presign, roomPassword as fetchRoomPassword, roomState } from "../lib/api";
 import { MeshRTC } from "../lib/webrtc";
 import { ReliableWS } from "../lib/ws";
 
@@ -36,12 +36,15 @@ export function RoomPage() {
   const [deviceId, setDeviceId] = useState("");
   const [audioInputs, setAudioInputs] = useState<MediaDeviceInfo[]>([]);
   const [expanded, setExpanded] = useState(false);
-  const [roomPassword] = useState("••••••••");
+  const [roomPassword, setRoomPassword] = useState("вЂўвЂўвЂўвЂўвЂўвЂўвЂўвЂў");
   const [volumes, setVolumes] = useState<Record<string, number>>({});
 
   const wsRef = useRef<ReliableWS | null>(null);
   const rtcRef = useRef<MeshRTC | null>(null);
   const remoteStreams = useRef<Map<string, MediaStream>>(new Map());
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const gainRef = useRef<Map<string, GainNode>>(new Map());
+  const audioElRef = useRef<Map<string, HTMLAudioElement>>(new Map());
 
   const meIsHost = hostGuestID === meGuestID;
 
@@ -51,11 +54,14 @@ export function RoomPage() {
       return;
     }
 
+    let myGuestID = "";
+
     roomState(roomCode, token)
       .then((state) => {
         setHostGuestID(state.host_guest_id);
-        setMeGuestID(state.me_guest_id);
-        setMembers((state.members || []).map((m: any) => ({ guestID: m.GuestID || m.guestID, displayName: m.DisplayName || m.displayName, joinOrder: m.JoinOrder || m.joinOrder })));
+        myGuestID = state.me_guest_id;
+        setMeGuestID(myGuestID);
+        setMembers((state.members || []).map((m: any) => ({ guestID: m.GuestID || m.guestID, displayName: m.DisplayName || m.displayName, joinOrder: m.JoinOrder || m.join_order || m.joinOrder })));
       })
       .catch(() => navigate("/"));
 
@@ -65,11 +71,16 @@ export function RoomPage() {
       },
       onMessage: (msg) => {
         if (msg.type === "room.member.joined" && msg.guest_id) {
-          setMembers((prev) => [...prev, { guestID: msg.guest_id!, displayName: String(msg.payload?.display_name || "Гость"), joinOrder: Number(msg.payload?.join_order || prev.length + 1) }]);
-          void rtcRef.current?.ensurePeer(msg.guest_id, true);
+          setMembers((prev) => [...prev, { guestID: msg.guest_id!, displayName: String(msg.payload?.display_name || "Guest"), joinOrder: Number(msg.payload?.join_order || prev.length + 1) }]);
+          if (msg.guest_id !== myGuestID) {
+            void rtcRef.current?.ensurePeer(msg.guest_id, true);
+          }
         }
         if (msg.type === "room.host.changed") {
           setHostGuestID(String(msg.payload?.host_guest_id || ""));
+        }
+        if (msg.type === "room.member.left" && msg.guest_id) {
+          setMembers((prev) => prev.filter((m) => m.guestID !== msg.guest_id));
         }
         if (msg.type === "chat.message.created") {
           setMessages((prev) => [...prev, { id: crypto.randomUUID(), guest: msg.guest_id || "", text: String(msg.payload?.text || ""), image: msg.payload?.image_url as string | undefined }]);
@@ -91,8 +102,24 @@ export function RoomPage() {
     ws.connect();
     wsRef.current = ws;
 
-    const rtc = new MeshRTC(ws, meGuestID, (guestId, stream) => {
+    const rtc = new MeshRTC(ws, myGuestID, (guestId, stream) => {
       remoteStreams.current.set(guestId, stream);
+      if (!audioCtxRef.current) {
+        audioCtxRef.current = new AudioContext();
+      }
+      if (!audioElRef.current.has(guestId)) {
+        const el = new Audio();
+        el.autoplay = true;
+        el.srcObject = stream;
+        void el.play().catch(() => undefined);
+        audioElRef.current.set(guestId, el);
+
+        const source = audioCtxRef.current.createMediaStreamSource(stream);
+        const gain = audioCtxRef.current.createGain();
+        gain.gain.value = (volumes[guestId] ?? 100) / 100;
+        source.connect(gain).connect(audioCtxRef.current.destination);
+        gainRef.current.set(guestId, gain);
+      }
       if (mainVideoRef.current && !mainVideoRef.current.srcObject) {
         mainVideoRef.current.srcObject = stream;
         mainVideoRef.current.play().catch(() => undefined);
@@ -100,18 +127,32 @@ export function RoomPage() {
     });
     rtcRef.current = rtc;
 
-    navigator.mediaDevices.enumerateDevices().then((devices) => {
-      const inputs = devices.filter((d) => d.kind === "audioinput");
-      setAudioInputs(inputs);
-      if (inputs[0]) setDeviceId(inputs[0].deviceId);
-    }).catch(() => undefined);
+    navigator.mediaDevices
+      .enumerateDevices()
+      .then((devices) => {
+        const inputs = devices.filter((d) => d.kind === "audioinput");
+        setAudioInputs(inputs);
+        if (inputs[0]) setDeviceId(inputs[0].deviceId);
+      })
+      .catch(() => undefined);
 
     return () => {
       ws.disconnect();
       rtc.close();
+      gainRef.current.forEach((g) => g.disconnect());
+      gainRef.current.clear();
+      audioElRef.current.forEach((el) => {
+        el.pause();
+        el.srcObject = null;
+      });
+      audioElRef.current.clear();
+      if (audioCtxRef.current) {
+        void audioCtxRef.current.close();
+        audioCtxRef.current = null;
+      }
       void leaveRoom(roomCode, token).catch(() => undefined);
     };
-  }, [navigate, roomCode, token, meGuestID]);
+  }, [navigate, roomCode, token]);
 
   const inviteLink = `${window.location.origin}/invite/${roomCode}`;
 
@@ -177,47 +218,76 @@ export function RoomPage() {
   return (
     <main className="room-page">
       <section className={expanded ? "stream-panel expanded" : "stream-panel"}>
-        <div className="room-code-badge">Код: {roomCode}</div>
+        <div className="room-code-badge">Code: {roomCode}</div>
         <video ref={mainVideoRef} className="stream-video" autoPlay playsInline controls />
-        <button className="expand-btn" onClick={() => setExpanded((v) => !v)}>{expanded ? "Свернуть" : "Развернуть"}</button>
+        <button className="expand-btn" onClick={() => setExpanded((v) => !v)}>
+          {expanded ? "Collapse" : "Expand"}
+        </button>
       </section>
 
       <aside className="side-panel">
         <div className="menu-box">
-          <button className="menu-toggle" onClick={() => setMenuOpen((v) => !v)}>Меню</button>
+          <button className="menu-toggle" onClick={() => setMenuOpen((v) => !v)}>
+            Menu
+          </button>
           {menuOpen && (
             <div className="menu-pop">
-              <button onClick={() => navigator.clipboard.writeText(inviteLink)}><Copy size={16} /> Скопировать ссылку</button>
-              <button onClick={startScreen}><MonitorUp size={16} /> Показать экран</button>
-              <button onClick={stopScreen}><Power size={16} /> Остановить экран</button>
-              <button onClick={toggleCam}><Camera size={16} /> Включить веб-камеру</button>
+              <button onClick={() => navigator.clipboard.writeText(inviteLink)}>
+                <Copy size={16} /> Copy link
+              </button>
+              <button onClick={startScreen}>
+                <MonitorUp size={16} /> Share screen
+              </button>
+              <button onClick={stopScreen}>
+                <Power size={16} /> Stop screen
+              </button>
+              <button onClick={toggleCam}>
+                <Camera size={16} /> Enable webcam
+              </button>
               <button
-                onMouseEnter={() => setRoomPasswordVisible(true)}
+                onMouseEnter={() => {
+                  setRoomPasswordVisible(true);
+                  if (roomPassword === "вЂўвЂўвЂўвЂўвЂўвЂўвЂўвЂў") {
+                    void fetchRoomPassword(roomCode, token)
+                      .then((d) => setRoomPassword(d.room_password))
+                      .catch(() => undefined);
+                  }
+                }}
                 onMouseLeave={() => setRoomPasswordVisible(false)}
                 onClick={() => navigator.clipboard.writeText(roomPassword)}
               >
-                <KeyRound size={16} /> Пароль комнаты: {roomPasswordVisible ? roomPassword : "••••••"}
+                <KeyRound size={16} /> Room password: {roomPasswordVisible ? roomPassword : "вЂўвЂўвЂўвЂўвЂўвЂў"}
               </button>
-              {meIsHost && <button className="danger" onClick={close}>Закрыть комнату</button>}
+              {meIsHost && (
+                <button className="danger" onClick={close}>
+                  Close room
+                </button>
+              )}
             </div>
           )}
         </div>
 
         <div className="mic-box">
-          <button className="icon-btn" onClick={toggleMic}>{isMicOn ? <Mic size={18} /> : <MicOff size={18} />}</button>
+          <button className="icon-btn" onClick={toggleMic}>
+            {isMicOn ? <Mic size={18} /> : <MicOff size={18} />}
+          </button>
           <select value={deviceId} onChange={(e) => void switchMic(e.target.value)}>
             {audioInputs.map((d) => (
-              <option key={d.deviceId} value={d.deviceId}>{d.label || "Микрофон"}</option>
+              <option key={d.deviceId} value={d.deviceId}>
+                {d.label || "Microphone"}
+              </option>
             ))}
           </select>
         </div>
 
         <div className="participants-box">
-          <h3>Участники</h3>
+          <h3>Participants</h3>
           <div className="participants-scroll">
             {members.map((m) => (
               <div key={m.guestID} className="participant-row">
-                <div className="participant-name">{m.displayName} {m.guestID === hostGuestID ? "(host)" : ""}</div>
+                <div className="participant-name">
+                  {m.displayName} {m.guestID === hostGuestID ? "(host)" : ""}
+                </div>
                 <input
                   type="range"
                   min={0}
@@ -226,11 +296,9 @@ export function RoomPage() {
                   onChange={(e) => {
                     const v = Number(e.target.value);
                     setVolumes((prev) => ({ ...prev, [m.guestID]: v }));
-                    const stream = remoteStreams.current.get(m.guestID);
-                    if (stream) {
-                      stream.getAudioTracks().forEach((t) => {
-                        t.enabled = v > 0;
-                      });
+                    const gain = gainRef.current.get(m.guestID);
+                    if (gain) {
+                      gain.gain.value = v / 100;
                     }
                   }}
                 />
@@ -241,19 +309,26 @@ export function RoomPage() {
         </div>
 
         <div className="chat-box">
-          <h3>Чат</h3>
+          <h3>Chat</h3>
           <div className="messages">
             {messages.map((m) => (
               <div className="message" key={m.id}>
-                <b>{memberLabel.get(m.guest) || "Вы"}:</b> {m.text}
+                <b>{memberLabel.get(m.guest) || "You"}:</b> {m.text}
                 {m.image && <img src={m.image} alt="attachment" />}
               </div>
             ))}
           </div>
           <div className="chat-controls">
-            <input value={chatInput} onChange={(e) => setChatInput(e.target.value)} placeholder="Сообщение" />
-            <input type="file" accept="image/*" onChange={(e) => { const f = e.target.files?.[0]; if (f) void sendImage(f); }} />
-            <button onClick={sendText}>Отправить</button>
+            <input value={chatInput} onChange={(e) => setChatInput(e.target.value)} placeholder="Message" />
+            <input
+              type="file"
+              accept="image/*"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void sendImage(f);
+              }}
+            />
+            <button onClick={sendText}>Send</button>
           </div>
         </div>
       </aside>

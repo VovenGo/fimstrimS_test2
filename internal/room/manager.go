@@ -1,4 +1,4 @@
-﻿package room
+package room
 
 import (
 	"errors"
@@ -21,24 +21,25 @@ var (
 )
 
 type ActiveRoom struct {
-	ID           string
-	Code         string
-	RoomPassHash string
-	HostGuestID  string
-	CreatedAt    time.Time
-	ClosedAt     *time.Time
-	Members      map[string]*Member
-	JoinCounter  int
-	NextEventSeq int64
+	ID            string
+	Code          string
+	RoomPassHash  string
+	RoomPassPlain string
+	HostGuestID   string
+	CreatedAt     time.Time
+	ClosedAt      *time.Time
+	Members       map[string]*Member
+	JoinCounter   int
+	NextEventSeq  int64
 }
 
 type Member struct {
-	MemberID       string
-	GuestID        string
-	DisplayName    string
-	JoinOrder      int
-	Connected      bool
-	DisconnectedAt *time.Time
+	MemberID       string     `json:"member_id"`
+	GuestID        string     `json:"guest_id"`
+	DisplayName    string     `json:"display_name"`
+	JoinOrder      int        `json:"join_order"`
+	Connected      bool       `json:"connected"`
+	DisconnectedAt *time.Time `json:"disconnected_at,omitempty"`
 }
 
 type Manager struct {
@@ -75,14 +76,15 @@ func (m *Manager) CreateRoom(displayName, roomPass string) (*ActiveRoom, *Member
 	memberID := uuid.NewString()
 	now := time.Now().UTC()
 	room := &ActiveRoom{
-		ID:           uuid.NewString(),
-		Code:         code,
-		RoomPassHash: passHash,
-		HostGuestID:  guestID,
-		CreatedAt:    now,
-		Members:      make(map[string]*Member),
-		JoinCounter:  1,
-		NextEventSeq: 1,
+		ID:            uuid.NewString(),
+		Code:          code,
+		RoomPassHash:  passHash,
+		RoomPassPlain: roomPass,
+		HostGuestID:   guestID,
+		CreatedAt:     now,
+		Members:       make(map[string]*Member),
+		JoinCounter:   1,
+		NextEventSeq:  1,
 	}
 	member := &Member{MemberID: memberID, GuestID: guestID, DisplayName: sanitizeName(displayName), JoinOrder: 1, Connected: true}
 	room.Members[member.GuestID] = member
@@ -198,6 +200,16 @@ func (m *Manager) GetRoom(code string) (*ActiveRoom, error) {
 		return nil, ErrRoomNotFound
 	}
 	return room, nil
+}
+
+func (m *Manager) RoomPassword(code string) (string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	room, ok := m.roomsByCode[strings.ToUpper(code)]
+	if !ok {
+		return "", ErrRoomNotFound
+	}
+	return room.RoomPassPlain, nil
 }
 
 func (m *Manager) MembersSnapshot(code string) ([]Member, string, error) {

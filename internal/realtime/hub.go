@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 )
 
@@ -25,19 +26,22 @@ type EventSequencer interface {
 }
 
 type Hub struct {
-	mu           sync.RWMutex
-	byRoom       map[string]map[string]*Client
-	upgrader     websocket.Upgrader
-	sequencer    EventSequencer
-	onDisconnect func(roomCode, guestID string)
+	mu            sync.RWMutex
+	byRoom        map[string]map[string]*Client
+	historyByRoom map[string][]Envelope
+	upgrader      websocket.Upgrader
+	sequencer     EventSequencer
+	onDisconnect  func(roomCode, guestID string)
 }
 
 type Client struct {
-	roomCode string
-	guestID  string
-	conn     *websocket.Conn
-	send     chan Envelope
-	hub      *Hub
+	roomCode     string
+	guestID      string
+	connectionID string
+	lastSeq      int64
+	conn         *websocket.Conn
+	send         chan Envelope
+	hub          *Hub
 }
 
 const (
@@ -49,9 +53,10 @@ const (
 
 func NewHub(sequencer EventSequencer, onDisconnect func(roomCode, guestID string)) *Hub {
 	return &Hub{
-		byRoom:       map[string]map[string]*Client{},
-		sequencer:    sequencer,
-		onDisconnect: onDisconnect,
+		byRoom:        map[string]map[string]*Client{},
+		historyByRoom: map[string][]Envelope{},
+		sequencer:     sequencer,
+		onDisconnect:  onDisconnect,
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  1024,
 			WriteBufferSize: 1024,
@@ -65,8 +70,14 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request, roomCode, guestID 
 	if err != nil {
 		return err
 	}
-	client := &Client{roomCode: roomCode, guestID: guestID, conn: conn, send: make(chan Envelope, 64), hub: h}
+	client := &Client{roomCode: roomCode, guestID: guestID, connectionID: uuid.NewString(), conn: conn, send: make(chan Envelope, 64), hub: h}
 	h.register(client)
+	client.send <- Envelope{
+		Type:     "server.welcome",
+		RoomCode: roomCode,
+		GuestID:  guestID,
+		Payload:  map[string]any{"connection_id": client.connectionID},
+	}
 	go client.writePump()
 	client.readPump()
 	return nil
@@ -100,6 +111,7 @@ func (h *Hub) Broadcast(ctx context.Context, roomCode string, env Envelope) {
 	if err == nil {
 		env.Seq = seq
 	}
+	h.appendHistory(roomCode, env)
 	h.mu.RLock()
 	clients := h.byRoom[roomCode]
 	h.mu.RUnlock()
@@ -180,6 +192,17 @@ func (c *Client) writePump() {
 
 func (c *Client) handleIncoming(env Envelope) {
 	switch env.Type {
+	case "client.resume":
+		if lastRaw, ok := env.Payload["last_seq"].(float64); ok {
+			c.lastSeq = int64(lastRaw)
+			c.hub.replayFrom(c, c.lastSeq)
+		}
+		c.hub.SendTo(c.roomCode, c.guestID, Envelope{
+			Type:     "room.state.sync",
+			RoomCode: c.roomCode,
+			GuestID:  c.guestID,
+			Payload:  map[string]any{"resume_ok": true},
+		})
 	case "client.heartbeat":
 		c.hub.SendTo(c.roomCode, c.guestID, Envelope{Type: "server.heartbeat.ack", RoomCode: c.roomCode, GuestID: c.guestID, Payload: map[string]any{"ts": time.Now().UnixMilli()}})
 	case "chat.message.created", "media.screen.started", "media.screen.stopped", "media.track.updated":
@@ -203,6 +226,7 @@ func (h *Hub) CloseRoom(roomCode string) {
 	h.mu.Lock()
 	clients := h.byRoom[roomCode]
 	delete(h.byRoom, roomCode)
+	delete(h.historyByRoom, roomCode)
 	h.mu.Unlock()
 	for _, c := range clients {
 		c.send <- Envelope{Type: "room.closed", RoomCode: roomCode}
@@ -217,4 +241,30 @@ func (h *Hub) EnsureConnected(roomCode, guestID string) error {
 		return errors.New("not connected")
 	}
 	return nil
+}
+
+func (h *Hub) appendHistory(roomCode string, env Envelope) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	history := append(h.historyByRoom[roomCode], env)
+	if len(history) > 500 {
+		history = history[len(history)-500:]
+	}
+	h.historyByRoom[roomCode] = history
+}
+
+func (h *Hub) replayFrom(c *Client, lastSeq int64) {
+	h.mu.RLock()
+	history := append([]Envelope(nil), h.historyByRoom[c.roomCode]...)
+	h.mu.RUnlock()
+	for _, event := range history {
+		if event.Seq <= lastSeq {
+			continue
+		}
+		select {
+		case c.send <- event:
+		default:
+			return
+		}
+	}
 }

@@ -19,6 +19,7 @@ export class ReliableWS {
   private closed = false;
   private retries = 0;
   private heartbeat: number | null = null;
+  private lastSeq = 0;
 
   constructor(private token: string, private handlers: Handlers) {}
 
@@ -44,12 +45,18 @@ export class ReliableWS {
     this.ws.onopen = () => {
       this.retries = 0;
       this.handlers.onOpen?.();
+      if (this.lastSeq > 0) {
+        this.send({ type: "client.resume", payload: { last_seq: this.lastSeq } });
+      }
       this.send({ type: "client.heartbeat" });
       if (this.heartbeat) window.clearInterval(this.heartbeat);
       this.heartbeat = window.setInterval(() => this.send({ type: "client.heartbeat" }), 20000);
     };
     this.ws.onmessage = (ev) => {
       const parsed = JSON.parse(ev.data) as WSMessage;
+      if (typeof parsed.seq === "number" && parsed.seq > this.lastSeq) {
+        this.lastSeq = parsed.seq;
+      }
       this.handlers.onMessage(parsed);
     };
     this.ws.onclose = () => {

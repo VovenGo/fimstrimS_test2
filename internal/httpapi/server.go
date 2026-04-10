@@ -48,7 +48,28 @@ func NewServer(cfg config.Config, st *store.Store, rm *room.Manager, ps *presenc
 			old.Stop()
 		}
 		s.discTimers[key] = time.AfterFunc(time.Duration(cfg.RoomDisconnectGraceS)*time.Second, func() {
-			_, _, _, _ = rm.LeaveNow(roomCode, guestID)
+			updated, wasHost, isEmpty, err := rm.LeaveNow(roomCode, guestID)
+			if err != nil {
+				return
+			}
+			s.hub.Broadcast(context.Background(), roomCode, realtime.Envelope{
+				Type:     "room.member.left",
+				RoomCode: roomCode,
+				GuestID:  guestID,
+			})
+			if isEmpty {
+				_ = s.store.CloseRoom(context.Background(), updated.ID)
+				s.hub.Broadcast(context.Background(), roomCode, realtime.Envelope{Type: "room.closed", RoomCode: roomCode})
+				s.hub.CloseRoom(roomCode)
+				return
+			}
+			if wasHost {
+				s.hub.Broadcast(context.Background(), roomCode, realtime.Envelope{
+					Type:     "room.host.changed",
+					RoomCode: roomCode,
+					Payload:  map[string]any{"host_guest_id": updated.HostGuestID},
+				})
+			}
 		})
 		s.discMu.Unlock()
 	})
@@ -70,6 +91,7 @@ func (s *Server) Router() http.Handler {
 		api.Post("/rooms/{code}/close", s.closeRoom)
 		api.Get("/rooms/{code}/invite", s.inviteData)
 		api.Get("/rooms/{code}/state", s.roomState)
+		api.Get("/rooms/{code}/password", s.roomPassword)
 		api.Post("/uploads/presign", s.presignUpload)
 	})
 	r.Get("/ws", s.ws)
@@ -237,6 +259,28 @@ func (s *Server) roomState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	render.JSON(w, r, map[string]any{"room_code": code, "host_guest_id": hostID, "members": members, "me_guest_id": claims.GuestID})
+}
+
+func (s *Server) roomPassword(w http.ResponseWriter, r *http.Request) {
+	claims, ok := s.authFromReq(r)
+	if !ok {
+		render.Status(r, http.StatusUnauthorized)
+		render.JSON(w, r, map[string]any{"error": "unauthorized"})
+		return
+	}
+	code := strings.ToUpper(chi.URLParam(r, "code"))
+	if claims.RoomCode != code {
+		render.Status(r, http.StatusForbidden)
+		render.JSON(w, r, map[string]any{"error": "forbidden"})
+		return
+	}
+	pass, err := s.rooms.RoomPassword(code)
+	if err != nil {
+		render.Status(r, http.StatusNotFound)
+		render.JSON(w, r, map[string]any{"error": "room not found"})
+		return
+	}
+	render.JSON(w, r, map[string]any{"room_password": pass})
 }
 
 func (s *Server) presignUpload(w http.ResponseWriter, r *http.Request) {

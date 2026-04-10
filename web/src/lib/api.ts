@@ -24,6 +24,10 @@ export async function roomState(code: string, token: string) {
   return request(`/api/v1/rooms/${code}/state`, { headers: { Authorization: `Bearer ${token}` } });
 }
 
+export async function roomPassword(code: string, token: string) {
+  return request(`/api/v1/rooms/${code}/password`, { headers: { Authorization: `Bearer ${token}` } });
+}
+
 export async function leaveRoom(code: string, token: string) {
   return request(`/api/v1/rooms/${code}/leave`, { method: "POST", headers: { Authorization: `Bearer ${token}` } });
 }
