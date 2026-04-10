@@ -35,6 +35,7 @@ type Hub struct {
 	onDisconnect  func(roomCode, guestID string)
 	onConnect     func(roomCode, guestID string)
 	onResume      func(roomCode, guestID string)
+	onReplay      func(roomCode, guestID string, replayed int, gap int64)
 }
 
 type Client struct {
@@ -60,6 +61,7 @@ func NewHub(
 	onSignal func(roomCode, fromGuestID, typ string, payload map[string]any),
 	onConnect func(roomCode, guestID string),
 	onResume func(roomCode, guestID string),
+	onReplay func(roomCode, guestID string, replayed int, gap int64),
 ) *Hub {
 	return &Hub{
 		byRoom:        map[string]map[string]*Client{},
@@ -69,6 +71,7 @@ func NewHub(
 		onSignal:      onSignal,
 		onConnect:     onConnect,
 		onResume:      onResume,
+		onReplay:      onReplay,
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  1024,
 			WriteBufferSize: 1024,
@@ -279,14 +282,29 @@ func (h *Hub) replayFrom(c *Client, lastSeq int64) {
 	h.mu.RLock()
 	history := append([]Envelope(nil), h.historyByRoom[c.roomCode]...)
 	h.mu.RUnlock()
+	replayed := 0
+	var gap int64
+	if len(history) > 0 {
+		gap = history[len(history)-1].Seq - lastSeq
+		if gap < 0 {
+			gap = 0
+		}
+	}
 	for _, event := range history {
 		if event.Seq <= lastSeq {
 			continue
 		}
 		select {
 		case c.send <- event:
+			replayed++
 		default:
+			if h.onReplay != nil {
+				h.onReplay(c.roomCode, c.guestID, replayed, gap)
+			}
 			return
 		}
+	}
+	if h.onReplay != nil {
+		h.onReplay(c.roomCode, c.guestID, replayed, gap)
 	}
 }

@@ -53,6 +53,7 @@ func NewServer(cfg config.Config, st *store.Store, rm *room.Manager, ps *presenc
 	})
 	s.hub = realtime.NewHub(rm, func(roomCode, guestID string) {
 		s.metrics.IncWSDisconnected()
+		s.metrics.TrackDisconnect(roomCode)
 		_, _, err := rm.MarkDisconnected(roomCode, guestID)
 		if err != nil {
 			return
@@ -94,8 +95,12 @@ func NewServer(cfg config.Config, st *store.Store, rm *room.Manager, ps *presenc
 		s.handleSFUSignal(roomCode, fromGuestID, typ, payload)
 	}, func(roomCode, guestID string) {
 		s.metrics.IncWSConnected()
+		s.metrics.TrackConnect(roomCode)
 	}, func(roomCode, guestID string) {
 		s.metrics.IncWSResumeEvents()
+		s.metrics.TrackResume(roomCode)
+	}, func(roomCode, guestID string, replayed int, gap int64) {
+		s.metrics.AddWSReplay(replayed, gap)
 	})
 	return s
 }
@@ -165,6 +170,7 @@ func decodeSessionDescription(raw any) (webrtc.SessionDescription, error) {
 
 func (s *Server) Router() http.Handler {
 	r := chi.NewRouter()
+	r.Use(requestLogMiddleware)
 	r.Use(cors.Handler(cors.Options{AllowedOrigins: s.cfg.AllowedOrigins, AllowedMethods: []string{"GET", "POST", "OPTIONS"}, AllowedHeaders: []string{"Authorization", "Content-Type"}, AllowCredentials: true}))
 
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
