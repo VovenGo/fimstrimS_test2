@@ -1,4 +1,4 @@
-const API_BASE = import.meta.env.VITE_API_BASE ?? "http://localhost:8080";
+const API_BASE = import.meta.env.VITE_API_BASE ?? "";
 
 export type RoomAuth = {
   room_code: string;
@@ -49,7 +49,8 @@ async function request(path: string, init: RequestInit = {}) {
     "Content-Type": "application/json",
     ...(init.headers ?? {})
   };
-  const resp = await fetch(`${API_BASE}${path}`, { ...init, headers });
+  const base = API_BASE || window.location.origin;
+  const resp = await fetch(`${base}${path}`, { ...init, headers });
   if (!resp.ok) {
     const body = await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }));
     throw new Error(body.error || `HTTP ${resp.status}`);
@@ -58,6 +59,7 @@ async function request(path: string, init: RequestInit = {}) {
 }
 
 export function wsUrl(token: string) {
-  const base = API_BASE.replace(/^http/, "ws");
+  const baseHttp = API_BASE || window.location.origin;
+  const base = baseHttp.replace(/^http/, "ws");
   return `${base}/ws?token=${encodeURIComponent(token)}`;
 }

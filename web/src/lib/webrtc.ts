@@ -105,6 +105,7 @@ export class MeshRTC {
 
   async onOffer(fromGuestId: string, sdp: RTCSessionDescriptionInit) {
     const pc = await this.ensurePeer(fromGuestId, false);
+    if (!pc) return;
     await pc.setRemoteDescription(new RTCSessionDescription(sdp));
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
