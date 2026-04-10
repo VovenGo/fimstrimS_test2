@@ -1,0 +1,317 @@
+package httpapi
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/fimstrims/fimstrims/internal/auth"
+	"github.com/fimstrims/fimstrims/internal/config"
+	"github.com/fimstrims/fimstrims/internal/presence"
+	"github.com/fimstrims/fimstrims/internal/realtime"
+	"github.com/fimstrims/fimstrims/internal/room"
+	"github.com/fimstrims/fimstrims/internal/store"
+	"github.com/fimstrims/fimstrims/internal/uploads"
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/cors"
+	"github.com/go-chi/render"
+	"github.com/google/uuid"
+)
+
+type Server struct {
+	cfg        config.Config
+	store      *store.Store
+	rooms      *room.Manager
+	verifier   *auth.ServicePasswordVerifier
+	hub        *realtime.Hub
+	presence   *presence.Service
+	uploads    *uploads.Service
+	discMu     sync.Mutex
+	discTimers map[string]*time.Timer
+}
+
+func NewServer(cfg config.Config, st *store.Store, rm *room.Manager, ps *presence.Service, up *uploads.Service) *Server {
+	s := &Server{cfg: cfg, store: st, rooms: rm, verifier: auth.NewServicePasswordVerifier(cfg.ServicePasswordHash, cfg.ServicePasswordRaw), presence: ps, uploads: up, discTimers: map[string]*time.Timer{}}
+	s.hub = realtime.NewHub(rm, func(roomCode, guestID string) {
+		_, _, err := rm.MarkDisconnected(roomCode, guestID)
+		if err != nil {
+			return
+		}
+		key := roomCode + ":" + guestID
+		s.discMu.Lock()
+		if old := s.discTimers[key]; old != nil {
+			old.Stop()
+		}
+		s.discTimers[key] = time.AfterFunc(time.Duration(cfg.RoomDisconnectGraceS)*time.Second, func() {
+			_, _, _, _ = rm.LeaveNow(roomCode, guestID)
+		})
+		s.discMu.Unlock()
+	})
+	return s
+}
+
+func (s *Server) Router() http.Handler {
+	r := chi.NewRouter()
+	r.Use(cors.Handler(cors.Options{AllowedOrigins: s.cfg.AllowedOrigins, AllowedMethods: []string{"GET", "POST", "OPTIONS"}, AllowedHeaders: []string{"Authorization", "Content-Type"}, AllowCredentials: true}))
+
+	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+	r.Route("/api/v1", func(api chi.Router) {
+		api.Post("/rooms", s.createRoom)
+		api.Post("/rooms/join", s.joinRoom)
+		api.Post("/rooms/{code}/leave", s.leaveRoom)
+		api.Post("/rooms/{code}/close", s.closeRoom)
+		api.Get("/rooms/{code}/invite", s.inviteData)
+		api.Get("/rooms/{code}/state", s.roomState)
+		api.Post("/uploads/presign", s.presignUpload)
+	})
+	r.Get("/ws", s.ws)
+	return r
+}
+
+type createRoomReq struct {
+	Name            string `json:"name"`
+	RoomPassword    string `json:"room_password"`
+	ServicePassword string `json:"service_password"`
+}
+
+type joinRoomReq struct {
+	Name            string `json:"name"`
+	Code            string `json:"code"`
+	RoomPassword    string `json:"room_password"`
+	ServicePassword string `json:"service_password"`
+}
+
+type roomResp struct {
+	RoomCode    string `json:"room_code"`
+	GuestID     string `json:"guest_id"`
+	DisplayName string `json:"display_name"`
+	HostGuestID string `json:"host_guest_id"`
+	Token       string `json:"token"`
+}
+
+func (s *Server) createRoom(w http.ResponseWriter, r *http.Request) {
+	var req createRoomReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, map[string]any{"error": "bad request"})
+		return
+	}
+	if !s.verifier.Verify(req.ServicePassword) {
+		render.Status(r, http.StatusForbidden)
+		render.JSON(w, r, map[string]any{"error": "invalid service password"})
+		return
+	}
+	roomState, member, err := s.rooms.CreateRoom(req.Name, req.RoomPassword)
+	if err != nil {
+		render.Status(r, http.StatusInternalServerError)
+		render.JSON(w, r, map[string]any{"error": err.Error()})
+		return
+	}
+	_ = s.store.CreateRoom(r.Context(), store.RoomRecord{ID: roomState.ID, Code: roomState.Code, HostGuestID: roomState.HostGuestID, RoomPasswordH: roomState.RoomPassHash, CreatedAt: roomState.CreatedAt, LastActivityAt: roomState.CreatedAt})
+	_ = s.store.AddMember(r.Context(), store.MemberRecord{ID: member.MemberID, RoomID: roomState.ID, GuestID: member.GuestID, DisplayName: member.DisplayName, JoinedAt: time.Now().UTC(), JoinOrder: member.JoinOrder})
+	token, _ := auth.SignSession(s.cfg.JWTSecret, roomState.Code, member.GuestID, member.DisplayName)
+	render.Status(r, http.StatusCreated)
+	render.JSON(w, r, roomResp{RoomCode: roomState.Code, GuestID: member.GuestID, DisplayName: member.DisplayName, HostGuestID: roomState.HostGuestID, Token: token})
+}
+
+func (s *Server) joinRoom(w http.ResponseWriter, r *http.Request) {
+	var req joinRoomReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, map[string]any{"error": "bad request"})
+		return
+	}
+	if !s.verifier.Verify(req.ServicePassword) {
+		render.Status(r, http.StatusForbidden)
+		render.JSON(w, r, map[string]any{"error": "invalid service password"})
+		return
+	}
+	roomState, member, err := s.rooms.JoinRoom(req.Code, req.Name, req.RoomPassword)
+	if err != nil {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, map[string]any{"error": err.Error()})
+		return
+	}
+	_ = s.store.AddMember(r.Context(), store.MemberRecord{ID: member.MemberID, RoomID: roomState.ID, GuestID: member.GuestID, DisplayName: member.DisplayName, JoinedAt: time.Now().UTC(), JoinOrder: member.JoinOrder})
+	token, _ := auth.SignSession(s.cfg.JWTSecret, roomState.Code, member.GuestID, member.DisplayName)
+	s.hub.Broadcast(r.Context(), roomState.Code, realtime.Envelope{Type: "room.member.joined", RoomCode: roomState.Code, GuestID: member.GuestID, Payload: map[string]any{"display_name": member.DisplayName, "join_order": member.JoinOrder}})
+	render.JSON(w, r, roomResp{RoomCode: roomState.Code, GuestID: member.GuestID, DisplayName: member.DisplayName, HostGuestID: roomState.HostGuestID, Token: token})
+}
+
+func (s *Server) leaveRoom(w http.ResponseWriter, r *http.Request) {
+	claims, ok := s.authFromReq(r)
+	if !ok {
+		render.Status(r, http.StatusUnauthorized)
+		render.JSON(w, r, map[string]any{"error": "unauthorized"})
+		return
+	}
+	code := strings.ToUpper(chi.URLParam(r, "code"))
+	if claims.RoomCode != code {
+		render.Status(r, http.StatusForbidden)
+		render.JSON(w, r, map[string]any{"error": "invalid room"})
+		return
+	}
+	roomState, wasHost, isEmpty, err := s.rooms.LeaveNow(code, claims.GuestID)
+	if err != nil {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, map[string]any{"error": err.Error()})
+		return
+	}
+	if isEmpty {
+		_ = s.store.CloseRoom(r.Context(), roomState.ID)
+		s.hub.Broadcast(r.Context(), code, realtime.Envelope{Type: "room.closed", RoomCode: code})
+		s.hub.CloseRoom(code)
+		render.JSON(w, r, map[string]any{"closed": true})
+		return
+	}
+	if wasHost {
+		s.hub.Broadcast(r.Context(), code, realtime.Envelope{Type: "room.host.changed", RoomCode: code, Payload: map[string]any{"host_guest_id": roomState.HostGuestID}})
+	}
+	_ = s.store.TouchRoom(r.Context(), roomState.ID)
+	render.JSON(w, r, map[string]any{"ok": true})
+}
+
+func (s *Server) closeRoom(w http.ResponseWriter, r *http.Request) {
+	claims, ok := s.authFromReq(r)
+	if !ok {
+		render.Status(r, http.StatusUnauthorized)
+		render.JSON(w, r, map[string]any{"error": "unauthorized"})
+		return
+	}
+	code := strings.ToUpper(chi.URLParam(r, "code"))
+	roomState, err := s.rooms.CloseRoom(code, claims.GuestID)
+	if err != nil {
+		render.Status(r, http.StatusForbidden)
+		render.JSON(w, r, map[string]any{"error": err.Error()})
+		return
+	}
+	_ = s.store.CloseRoom(r.Context(), roomState.ID)
+	s.hub.Broadcast(r.Context(), code, realtime.Envelope{Type: "room.closing", RoomCode: code})
+	s.hub.CloseRoom(code)
+	render.JSON(w, r, map[string]any{"ok": true})
+}
+
+func (s *Server) inviteData(w http.ResponseWriter, r *http.Request) {
+	code := strings.ToUpper(chi.URLParam(r, "code"))
+	members, hostID, err := s.rooms.MembersSnapshot(code)
+	if err != nil {
+		render.Status(r, http.StatusNotFound)
+		render.JSON(w, r, map[string]any{"error": "room not found"})
+		return
+	}
+	hostName := ""
+	for _, m := range members {
+		if m.GuestID == hostID {
+			hostName = m.DisplayName
+			break
+		}
+	}
+	render.JSON(w, r, map[string]any{"room_code": code, "host_name": hostName, "require_room_password": true})
+}
+
+func (s *Server) roomState(w http.ResponseWriter, r *http.Request) {
+	claims, ok := s.authFromReq(r)
+	if !ok {
+		render.Status(r, http.StatusUnauthorized)
+		render.JSON(w, r, map[string]any{"error": "unauthorized"})
+		return
+	}
+	code := strings.ToUpper(chi.URLParam(r, "code"))
+	if claims.RoomCode != code {
+		render.Status(r, http.StatusForbidden)
+		render.JSON(w, r, map[string]any{"error": "forbidden"})
+		return
+	}
+	members, hostID, err := s.rooms.MembersSnapshot(code)
+	if err != nil {
+		render.Status(r, http.StatusNotFound)
+		render.JSON(w, r, map[string]any{"error": "room not found"})
+		return
+	}
+	render.JSON(w, r, map[string]any{"room_code": code, "host_guest_id": hostID, "members": members, "me_guest_id": claims.GuestID})
+}
+
+func (s *Server) presignUpload(w http.ResponseWriter, r *http.Request) {
+	claims, ok := s.authFromReq(r)
+	if !ok {
+		render.Status(r, http.StatusUnauthorized)
+		render.JSON(w, r, map[string]any{"error": "unauthorized"})
+		return
+	}
+	var req struct {
+		FileName    string `json:"file_name"`
+		ContentType string `json:"content_type"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, map[string]any{"error": "bad request"})
+		return
+	}
+	putURL, publicURL, err := s.uploads.PresignPut(r.Context(), claims.RoomCode, req.FileName, req.ContentType)
+	if err != nil {
+		render.Status(r, http.StatusInternalServerError)
+		render.JSON(w, r, map[string]any{"error": err.Error()})
+		return
+	}
+	render.JSON(w, r, map[string]any{"upload_url": putURL, "public_url": publicURL})
+}
+
+func (s *Server) ws(w http.ResponseWriter, r *http.Request) {
+	claims, ok := s.authFromReq(r)
+	if !ok {
+		if qt := r.URL.Query().Get("token"); qt != "" {
+			if parsed, err := auth.ParseSession(s.cfg.JWTSecret, qt); err == nil {
+				claims = parsed
+				ok = true
+			}
+		}
+	}
+	if !ok {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	rm, err := s.rooms.GetRoom(claims.RoomCode)
+	if err != nil || rm == nil {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	_, _, _ = s.rooms.Reconnect(claims.RoomCode, claims.GuestID)
+	key := claims.RoomCode + ":" + claims.GuestID
+	s.discMu.Lock()
+	if t := s.discTimers[key]; t != nil {
+		t.Stop()
+		delete(s.discTimers, key)
+	}
+	s.discMu.Unlock()
+	resume := uuid.NewString()
+	_ = s.presence.SetResumeToken(context.Background(), claims.RoomCode, claims.GuestID, resume)
+	_ = s.store.AddRoomEvent(r.Context(), rm.ID, "ws_connected", map[string]any{"guest_id": claims.GuestID})
+	if err := s.hub.ServeWS(w, r, claims.RoomCode, claims.GuestID); err != nil {
+		return
+	}
+}
+
+func (s *Server) authFromReq(r *http.Request) (auth.SessionClaims, bool) {
+	authHeader := r.Header.Get("Authorization")
+	if authHeader == "" || !strings.HasPrefix(authHeader, "Bearer ") {
+		return auth.SessionClaims{}, false
+	}
+	tok := strings.TrimPrefix(authHeader, "Bearer ")
+	claims, err := auth.ParseSession(s.cfg.JWTSecret, tok)
+	if err != nil {
+		return auth.SessionClaims{}, false
+	}
+	return claims, true
+}
+
+func IsNotFound(err error) bool {
+	return errors.Is(err, sql.ErrNoRows)
+}
