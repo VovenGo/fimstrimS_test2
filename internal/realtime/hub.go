@@ -33,6 +33,8 @@ type Hub struct {
 	sequencer     EventSequencer
 	onSignal      func(roomCode, fromGuestID, typ string, payload map[string]any)
 	onDisconnect  func(roomCode, guestID string)
+	onConnect     func(roomCode, guestID string)
+	onResume      func(roomCode, guestID string)
 }
 
 type Client struct {
@@ -56,6 +58,8 @@ func NewHub(
 	sequencer EventSequencer,
 	onDisconnect func(roomCode, guestID string),
 	onSignal func(roomCode, fromGuestID, typ string, payload map[string]any),
+	onConnect func(roomCode, guestID string),
+	onResume func(roomCode, guestID string),
 ) *Hub {
 	return &Hub{
 		byRoom:        map[string]map[string]*Client{},
@@ -63,6 +67,8 @@ func NewHub(
 		sequencer:     sequencer,
 		onDisconnect:  onDisconnect,
 		onSignal:      onSignal,
+		onConnect:     onConnect,
+		onResume:      onResume,
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  1024,
 			WriteBufferSize: 1024,
@@ -78,6 +84,9 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request, roomCode, guestID 
 	}
 	client := &Client{roomCode: roomCode, guestID: guestID, connectionID: uuid.NewString(), conn: conn, send: make(chan Envelope, 64), hub: h}
 	h.register(client)
+	if h.onConnect != nil {
+		h.onConnect(roomCode, guestID)
+	}
 	client.send <- Envelope{
 		Type:     "server.welcome",
 		RoomCode: roomCode,
@@ -199,6 +208,9 @@ func (c *Client) writePump() {
 func (c *Client) handleIncoming(env Envelope) {
 	switch env.Type {
 	case "client.resume":
+		if c.hub.onResume != nil {
+			c.hub.onResume(c.roomCode, c.guestID)
+		}
 		if lastRaw, ok := env.Payload["last_seq"].(float64); ok {
 			c.lastSeq = int64(lastRaw)
 			c.hub.replayFrom(c, c.lastSeq)

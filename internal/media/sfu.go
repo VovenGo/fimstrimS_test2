@@ -33,6 +33,12 @@ type trackBinding struct {
 	localTrack   *webrtc.TrackLocalStaticRTP
 }
 
+type Stats struct {
+	Rooms        int `json:"rooms"`
+	Participants int `json:"participants"`
+	Tracks       int `json:"tracks"`
+}
+
 func NewSFU(signal SignalOut) *SFU {
 	m := webrtc.MediaEngine{}
 	_ = m.RegisterDefaultCodecs()
@@ -234,4 +240,15 @@ func (s *SFU) renegotiate(roomCode, guestID string) {
 	}
 	s.mu.Unlock()
 	s.signal(roomCode, guestID, "signal.offer", map[string]any{"sdp": offer})
+}
+
+func (s *SFU) Stats() Stats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := Stats{Rooms: len(s.rooms)}
+	for _, room := range s.rooms {
+		out.Participants += len(room.participants)
+		out.Tracks += len(room.tracks)
+	}
+	return out
 }

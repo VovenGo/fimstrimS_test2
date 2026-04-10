@@ -13,6 +13,7 @@ import (
 	"github.com/fimstrims/fimstrims/internal/auth"
 	"github.com/fimstrims/fimstrims/internal/config"
 	"github.com/fimstrims/fimstrims/internal/media"
+	"github.com/fimstrims/fimstrims/internal/metrics"
 	"github.com/fimstrims/fimstrims/internal/presence"
 	"github.com/fimstrims/fimstrims/internal/realtime"
 	"github.com/fimstrims/fimstrims/internal/room"
@@ -32,6 +33,7 @@ type Server struct {
 	verifier   *auth.ServicePasswordVerifier
 	hub        *realtime.Hub
 	media      *media.SFU
+	metrics    *metrics.Service
 	presence   *presence.Service
 	uploads    *uploads.Service
 	discMu     sync.Mutex
@@ -40,6 +42,7 @@ type Server struct {
 
 func NewServer(cfg config.Config, st *store.Store, rm *room.Manager, ps *presence.Service, up *uploads.Service) *Server {
 	s := &Server{cfg: cfg, store: st, rooms: rm, verifier: auth.NewServicePasswordVerifier(cfg.ServicePasswordHash, cfg.ServicePasswordRaw), presence: ps, uploads: up, discTimers: map[string]*time.Timer{}}
+	s.metrics = metrics.New()
 	s.media = media.NewSFU(func(roomCode, guestID, typ string, payload map[string]any) {
 		s.hub.SendTo(roomCode, guestID, realtime.Envelope{
 			Type:     typ,
@@ -49,6 +52,7 @@ func NewServer(cfg config.Config, st *store.Store, rm *room.Manager, ps *presenc
 		})
 	})
 	s.hub = realtime.NewHub(rm, func(roomCode, guestID string) {
+		s.metrics.IncWSDisconnected()
 		_, _, err := rm.MarkDisconnected(roomCode, guestID)
 		if err != nil {
 			return
@@ -71,10 +75,12 @@ func NewServer(cfg config.Config, st *store.Store, rm *room.Manager, ps *presenc
 			})
 			if isEmpty {
 				_ = s.store.CloseRoom(context.Background(), updated.ID)
+				s.metrics.IncRoomsClosed()
 				s.hub.Broadcast(context.Background(), roomCode, realtime.Envelope{Type: "room.closed", RoomCode: roomCode})
 				s.hub.CloseRoom(roomCode)
 				return
 			}
+			s.metrics.IncLeaves()
 			if wasHost {
 				s.hub.Broadcast(context.Background(), roomCode, realtime.Envelope{
 					Type:     "room.host.changed",
@@ -86,6 +92,10 @@ func NewServer(cfg config.Config, st *store.Store, rm *room.Manager, ps *presenc
 		s.discMu.Unlock()
 	}, func(roomCode, fromGuestID, typ string, payload map[string]any) {
 		s.handleSFUSignal(roomCode, fromGuestID, typ, payload)
+	}, func(roomCode, guestID string) {
+		s.metrics.IncWSConnected()
+	}, func(roomCode, guestID string) {
+		s.metrics.IncWSResumeEvents()
 	})
 	return s
 }
@@ -93,6 +103,7 @@ func NewServer(cfg config.Config, st *store.Store, rm *room.Manager, ps *presenc
 func (s *Server) handleSFUSignal(roomCode, fromGuestID, typ string, payload map[string]any) {
 	switch typ {
 	case "signal.offer":
+		s.metrics.IncSFUOffers()
 		rawSDP, ok := payload["sdp"]
 		if !ok {
 			return
@@ -112,6 +123,7 @@ func (s *Server) handleSFUSignal(roomCode, fromGuestID, typ string, payload map[
 			Payload:  map[string]any{"sdp": answer},
 		})
 	case "signal.answer":
+		s.metrics.IncSFUAnswers()
 		rawSDP, ok := payload["sdp"]
 		if !ok {
 			return
@@ -122,6 +134,7 @@ func (s *Server) handleSFUSignal(roomCode, fromGuestID, typ string, payload map[
 		}
 		_ = s.media.HandleAnswer(roomCode, fromGuestID, desc)
 	case "signal.ice":
+		s.metrics.IncSFUIceCandidates()
 		raw, ok := payload["candidate"]
 		if !ok {
 			return
@@ -167,6 +180,7 @@ func (s *Server) Router() http.Handler {
 		api.Get("/rooms/{code}/state", s.roomState)
 		api.Get("/rooms/{code}/password", s.roomPassword)
 		api.Post("/uploads/presign", s.presignUpload)
+		api.Get("/ops/metrics", s.opsMetrics)
 	})
 	r.Get("/ws", s.ws)
 	return r
@@ -213,6 +227,8 @@ func (s *Server) createRoom(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.store.CreateRoom(r.Context(), store.RoomRecord{ID: roomState.ID, Code: roomState.Code, HostGuestID: roomState.HostGuestID, RoomPasswordH: roomState.RoomPassHash, CreatedAt: roomState.CreatedAt, LastActivityAt: roomState.CreatedAt})
 	_ = s.store.AddMember(r.Context(), store.MemberRecord{ID: member.MemberID, RoomID: roomState.ID, GuestID: member.GuestID, DisplayName: member.DisplayName, JoinedAt: time.Now().UTC(), JoinOrder: member.JoinOrder})
+	s.metrics.IncRoomsCreated()
+	s.metrics.IncJoins()
 	token, _ := auth.SignSession(s.cfg.JWTSecret, roomState.Code, member.GuestID, member.DisplayName)
 	render.Status(r, http.StatusCreated)
 	render.JSON(w, r, roomResp{RoomCode: roomState.Code, GuestID: member.GuestID, DisplayName: member.DisplayName, HostGuestID: roomState.HostGuestID, Token: token})
@@ -237,6 +253,7 @@ func (s *Server) joinRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.store.AddMember(r.Context(), store.MemberRecord{ID: member.MemberID, RoomID: roomState.ID, GuestID: member.GuestID, DisplayName: member.DisplayName, JoinedAt: time.Now().UTC(), JoinOrder: member.JoinOrder})
+	s.metrics.IncJoins()
 	token, _ := auth.SignSession(s.cfg.JWTSecret, roomState.Code, member.GuestID, member.DisplayName)
 	s.hub.Broadcast(r.Context(), roomState.Code, realtime.Envelope{Type: "room.member.joined", RoomCode: roomState.Code, GuestID: member.GuestID, Payload: map[string]any{"display_name": member.DisplayName, "join_order": member.JoinOrder}})
 	render.JSON(w, r, roomResp{RoomCode: roomState.Code, GuestID: member.GuestID, DisplayName: member.DisplayName, HostGuestID: roomState.HostGuestID, Token: token})
@@ -263,12 +280,14 @@ func (s *Server) leaveRoom(w http.ResponseWriter, r *http.Request) {
 	}
 	if isEmpty {
 		_ = s.store.CloseRoom(r.Context(), roomState.ID)
+		s.metrics.IncRoomsClosed()
 		s.media.RemovePeer(code, claims.GuestID)
 		s.hub.Broadcast(r.Context(), code, realtime.Envelope{Type: "room.closed", RoomCode: code})
 		s.hub.CloseRoom(code)
 		render.JSON(w, r, map[string]any{"closed": true})
 		return
 	}
+	s.metrics.IncLeaves()
 	s.media.RemovePeer(code, claims.GuestID)
 	if wasHost {
 		s.hub.Broadcast(r.Context(), code, realtime.Envelope{Type: "room.host.changed", RoomCode: code, Payload: map[string]any{"host_guest_id": roomState.HostGuestID}})
@@ -292,12 +311,21 @@ func (s *Server) closeRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.store.CloseRoom(r.Context(), roomState.ID)
+	s.metrics.IncRoomsClosed()
 	for _, m := range roomState.Members {
 		s.media.RemovePeer(code, m.GuestID)
 	}
 	s.hub.Broadcast(r.Context(), code, realtime.Envelope{Type: "room.closing", RoomCode: code})
 	s.hub.CloseRoom(code)
 	render.JSON(w, r, map[string]any{"ok": true})
+}
+
+func (s *Server) opsMetrics(w http.ResponseWriter, r *http.Request) {
+	render.JSON(w, r, map[string]any{
+		"counters": s.metrics.Snapshot(),
+		"sfu":      s.media.Stats(),
+		"ts":       time.Now().UTC(),
+	})
 }
 
 func (s *Server) inviteData(w http.ResponseWriter, r *http.Request) {
