@@ -6,6 +6,8 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 type Envelope struct {
 	Type     string         `json:"type"`
 	Seq      int64          `json:"seq,omitempty"`
+	TS       int64          `json:"ts,omitempty"`
 	RoomCode string         `json:"room_code,omitempty"`
 	GuestID  string         `json:"guest_id,omitempty"`
 	Payload  map[string]any `json:"payload,omitempty"`
@@ -34,7 +37,7 @@ type Hub struct {
 	onSignal      func(roomCode, fromGuestID, typ string, payload map[string]any)
 	onDisconnect  func(roomCode, guestID string)
 	onConnect     func(roomCode, guestID string)
-	onResume      func(roomCode, guestID string)
+	onResume      func(roomCode, guestID, resumeToken string, lastSeq int64) (bool, string)
 	onReplay      func(roomCode, guestID string, replayed int, gap int64)
 }
 
@@ -60,9 +63,14 @@ func NewHub(
 	onDisconnect func(roomCode, guestID string),
 	onSignal func(roomCode, fromGuestID, typ string, payload map[string]any),
 	onConnect func(roomCode, guestID string),
-	onResume func(roomCode, guestID string),
+	onResume func(roomCode, guestID, resumeToken string, lastSeq int64) (bool, string),
 	onReplay func(roomCode, guestID string, replayed int, gap int64),
+	allowedOrigins []string,
 ) *Hub {
+	allowed := make(map[string]struct{}, len(allowedOrigins))
+	for _, origin := range allowedOrigins {
+		allowed[strings.TrimSpace(strings.ToLower(origin))] = struct{}{}
+	}
 	return &Hub{
 		byRoom:        map[string]map[string]*Client{},
 		historyByRoom: map[string][]Envelope{},
@@ -75,12 +83,31 @@ func NewHub(
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  1024,
 			WriteBufferSize: 1024,
-			CheckOrigin:     func(r *http.Request) bool { return true },
+			CheckOrigin: func(r *http.Request) bool {
+				if len(allowed) == 0 {
+					return false
+				}
+				origin := strings.TrimSpace(strings.ToLower(r.Header.Get("Origin")))
+				if origin == "" {
+					// Non-browser clients (soak/smoke tools) may not send Origin.
+					return true
+				}
+				if _, ok := allowed[origin]; ok {
+					return true
+				}
+				u, err := url.Parse(origin)
+				if err != nil {
+					return false
+				}
+				sanitized := strings.ToLower(u.Scheme + "://" + u.Host)
+				_, ok := allowed[sanitized]
+				return ok
+			},
 		},
 	}
 }
 
-func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request, roomCode, guestID string) error {
+func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request, roomCode, guestID string, welcomePayload map[string]any) error {
 	conn, err := h.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return err
@@ -92,9 +119,10 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request, roomCode, guestID 
 	}
 	client.send <- Envelope{
 		Type:     "server.welcome",
+		TS:       time.Now().UTC().UnixMilli(),
 		RoomCode: roomCode,
 		GuestID:  guestID,
-		Payload:  map[string]any{"connection_id": client.connectionID},
+		Payload:  mergeMap(map[string]any{"connection_id": client.connectionID}, welcomePayload),
 	}
 	go client.writePump()
 	client.readPump()
@@ -129,6 +157,9 @@ func (h *Hub) Broadcast(ctx context.Context, roomCode string, env Envelope) {
 	if err == nil {
 		env.Seq = seq
 	}
+	if env.TS == 0 {
+		env.TS = time.Now().UTC().UnixMilli()
+	}
 	h.appendHistory(roomCode, env)
 	h.mu.RLock()
 	clients := h.byRoom[roomCode]
@@ -144,8 +175,15 @@ func (h *Hub) Broadcast(ctx context.Context, roomCode string, env Envelope) {
 }
 
 func (h *Hub) SendTo(roomCode, guestID string, env Envelope) {
+	if env.TS == 0 {
+		env.TS = time.Now().UTC().UnixMilli()
+	}
 	h.mu.RLock()
-	c := h.byRoom[roomCode][guestID]
+	roomClients := h.byRoom[roomCode]
+	var c *Client
+	if roomClients != nil {
+		c = roomClients[guestID]
+	}
 	h.mu.RUnlock()
 	if c == nil {
 		return
@@ -209,21 +247,30 @@ func (c *Client) writePump() {
 }
 
 func (c *Client) handleIncoming(env Envelope) {
+	if env.Payload == nil {
+		env.Payload = map[string]any{}
+	}
 	switch env.Type {
 	case "client.resume":
-		if c.hub.onResume != nil {
-			c.hub.onResume(c.roomCode, c.guestID)
-		}
 		if lastRaw, ok := env.Payload["last_seq"].(float64); ok {
 			c.lastSeq = int64(lastRaw)
-			c.hub.replayFrom(c, c.lastSeq)
 		}
-		c.hub.SendTo(c.roomCode, c.guestID, Envelope{
-			Type:     "room.state.sync",
-			RoomCode: c.roomCode,
-			GuestID:  c.guestID,
-			Payload:  map[string]any{"resume_ok": true},
-		})
+		resumeToken, _ := env.Payload["resume_token"].(string)
+		if resumeToken == "" {
+			c.hub.SendTo(c.roomCode, c.guestID, Envelope{Type: "room.resume.rejected", RoomCode: c.roomCode, GuestID: c.guestID, Payload: map[string]any{"reason": "missing resume_token"}})
+			return
+		}
+		var ok bool
+		var nextResumeToken string
+		if c.hub.onResume != nil {
+			ok, nextResumeToken = c.hub.onResume(c.roomCode, c.guestID, resumeToken, c.lastSeq)
+		}
+		if !ok {
+			c.hub.SendTo(c.roomCode, c.guestID, Envelope{Type: "room.resume.rejected", RoomCode: c.roomCode, GuestID: c.guestID, Payload: map[string]any{"reason": "invalid resume token"}})
+			return
+		}
+		c.hub.replayFrom(c, c.lastSeq)
+		c.hub.SendTo(c.roomCode, c.guestID, Envelope{Type: "room.resume.accepted", RoomCode: c.roomCode, GuestID: c.guestID, Payload: map[string]any{"resume_ok": true, "resume_token": nextResumeToken}})
 	case "client.heartbeat":
 		c.hub.SendTo(c.roomCode, c.guestID, Envelope{Type: "server.heartbeat.ack", RoomCode: c.roomCode, GuestID: c.guestID, Payload: map[string]any{"ts": time.Now().UnixMilli()}})
 	case "chat.message.created", "media.screen.started", "media.screen.stopped", "media.track.updated":
@@ -254,7 +301,7 @@ func (h *Hub) CloseRoom(roomCode string) {
 	delete(h.historyByRoom, roomCode)
 	h.mu.Unlock()
 	for _, c := range clients {
-		c.send <- Envelope{Type: "room.closed", RoomCode: roomCode}
+		safeSend(c.send, Envelope{Type: "room.closed", RoomCode: roomCode, TS: time.Now().UTC().UnixMilli()})
 		_ = c.conn.Close()
 	}
 }
@@ -306,5 +353,26 @@ func (h *Hub) replayFrom(c *Client, lastSeq int64) {
 	}
 	if h.onReplay != nil {
 		h.onReplay(c.roomCode, c.guestID, replayed, gap)
+	}
+}
+
+func mergeMap(base map[string]any, extra map[string]any) map[string]any {
+	out := map[string]any{}
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range extra {
+		out[k] = v
+	}
+	return out
+}
+
+func safeSend(ch chan Envelope, env Envelope) {
+	defer func() {
+		_ = recover()
+	}()
+	select {
+	case ch <- env:
+	default:
 	}
 }

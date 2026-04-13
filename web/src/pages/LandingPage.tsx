@@ -2,8 +2,6 @@ import { FormEvent, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { createRoom, joinRoom } from "../lib/api";
 
-const SERVICE_PASSWORD = "7F!mS#2026::Aq9vLx@3tR$uK8nP2zD5hM1wY^cJ4bG";
-
 export function LandingPage() {
   const [tab, setTab] = useState<"create" | "join">("create");
   const [name, setName] = useState("");
@@ -14,7 +12,7 @@ export function LandingPage() {
   const [error, setError] = useState("");
   const navigate = useNavigate();
 
-  const submitLabel = useMemo(() => (tab === "create" ? "Создать комнату" : "Войти"), [tab]);
+  const submitLabel = useMemo(() => (tab === "create" ? "РЎРѕР·РґР°С‚СЊ РєРѕРјРЅР°С‚Сѓ" : "Р’РѕР№С‚Рё"), [tab]);
 
   const onSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -44,19 +42,15 @@ export function LandingPage() {
 
       <section className="auth-card">
         <div className="tab-row">
-          <button className={tab === "create" ? "tab active" : "tab"} onClick={() => setTab("create")}>Создать комнату</button>
-          <button className={tab === "join" ? "tab active" : "tab"} onClick={() => setTab("join")}>Войти в комнату</button>
+          <button className={tab === "create" ? "tab active" : "tab"} onClick={() => setTab("create")}>РЎРѕР·РґР°С‚СЊ РєРѕРјРЅР°С‚Сѓ</button>
+          <button className={tab === "join" ? "tab active" : "tab"} onClick={() => setTab("join")}>Р’РѕР№С‚Рё РІ РєРѕРјРЅР°С‚Сѓ</button>
         </div>
 
         <form onSubmit={onSubmit} className="auth-form">
-          <label>Ваше имя<input value={name} onChange={(e) => setName(e.target.value)} required /></label>
-          {tab === "join" && <label>Код комнаты<input value={code} onChange={(e) => setCode(e.target.value.toUpperCase())} required /></label>}
-          <label>Пароль комнаты<input value={roomPassword} onChange={(e) => setRoomPassword(e.target.value)} required type="password" /></label>
-          <label>Пароль сервиса<input value={servicePassword} onChange={(e) => setServicePassword(e.target.value)} required type="password" /></label>
-
-          <div className="service-pass-hint">
-            Пароль сервиса для MVP: <code>{SERVICE_PASSWORD}</code>
-          </div>
+          <label>Р’Р°С€Рµ РёРјСЏ<input value={name} onChange={(e) => setName(e.target.value)} required /></label>
+          {tab === "join" && <label>РљРѕРґ РєРѕРјРЅР°С‚С‹<input value={code} onChange={(e) => setCode(e.target.value.toUpperCase())} required /></label>}
+          <label>РџР°СЂРѕР»СЊ РєРѕРјРЅР°С‚С‹<input value={roomPassword} onChange={(e) => setRoomPassword(e.target.value)} required type="password" /></label>
+          <label>РџР°СЂРѕР»СЊ СЃРµСЂРІРёСЃР°<input value={servicePassword} onChange={(e) => setServicePassword(e.target.value)} required type="password" /></label>
 
           {error && <div className="error">{error}</div>}
           <button className="primary" disabled={loading}>{loading ? "..." : submitLabel}</button>

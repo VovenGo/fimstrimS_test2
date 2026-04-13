@@ -20,6 +20,7 @@ export class ReliableWS {
   private retries = 0;
   private heartbeat: number | null = null;
   private lastSeq = 0;
+  private resumeToken = "";
 
   constructor(private token: string, private handlers: Handlers) {}
 
@@ -45,8 +46,8 @@ export class ReliableWS {
     this.ws.onopen = () => {
       this.retries = 0;
       this.handlers.onOpen?.();
-      if (this.lastSeq > 0) {
-        this.send({ type: "client.resume", payload: { last_seq: this.lastSeq } });
+      if (this.lastSeq > 0 && this.resumeToken) {
+        this.send({ type: "client.resume", payload: { last_seq: this.lastSeq, resume_token: this.resumeToken } });
       }
       this.send({ type: "client.heartbeat" });
       if (this.heartbeat) window.clearInterval(this.heartbeat);
@@ -54,8 +55,17 @@ export class ReliableWS {
     };
     this.ws.onmessage = (ev) => {
       const parsed = JSON.parse(ev.data) as WSMessage;
+      if (parsed.type === "server.welcome" && typeof parsed.payload?.resume_token === "string") {
+        this.resumeToken = parsed.payload.resume_token;
+      }
+      if (parsed.type === "room.resume.accepted" && typeof parsed.payload?.resume_token === "string") {
+        this.resumeToken = parsed.payload.resume_token;
+      }
       if (typeof parsed.seq === "number" && parsed.seq > this.lastSeq) {
         this.lastSeq = parsed.seq;
+      }
+      if (parsed.type === "room.resume.rejected") {
+        this.lastSeq = 0;
       }
       this.handlers.onMessage(parsed);
     };

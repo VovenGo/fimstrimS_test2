@@ -1,6 +1,6 @@
-﻿import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { Camera, Copy, Mic, MicOff, MonitorUp, Power, KeyRound } from "lucide-react";
+import { Camera, Copy, Mic, MicOff, MonitorUp, Power, RotateCcw, KeyRound } from "lucide-react";
 import { closeRoom, leaveRoom, presign, roomPassword as fetchRoomPassword, roomState } from "../lib/api";
 import { SFURTC } from "../lib/sfu";
 import { ReliableWS } from "../lib/ws";
@@ -13,6 +13,7 @@ type Member = {
 
 type Message = {
   id: string;
+  eventID: string;
   guest: string;
   text?: string;
   image?: string;
@@ -45,6 +46,7 @@ export function RoomPage() {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const gainRef = useRef<Map<string, GainNode>>(new Map());
   const audioElRef = useRef<Map<string, HTMLAudioElement>>(new Map());
+  const messageEventIDs = useRef<Set<string>>(new Set());
 
   const meIsHost = hostGuestID === meGuestID;
 
@@ -54,13 +56,10 @@ export function RoomPage() {
       return;
     }
 
-    let myGuestID = "";
-
     roomState(roomCode, token)
       .then((state) => {
         setHostGuestID(state.host_guest_id);
-        myGuestID = state.me_guest_id;
-        setMeGuestID(myGuestID);
+        setMeGuestID(state.me_guest_id);
         setMembers((state.members || []).map((m: any) => ({ guestID: m.GuestID || m.guestID, displayName: m.DisplayName || m.displayName, joinOrder: m.JoinOrder || m.join_order || m.joinOrder })));
       })
       .catch(() => navigate("/"));
@@ -71,7 +70,10 @@ export function RoomPage() {
       },
       onMessage: (msg) => {
         if (msg.type === "room.member.joined" && msg.guest_id) {
-          setMembers((prev) => [...prev, { guestID: msg.guest_id!, displayName: String(msg.payload?.display_name || "Guest"), joinOrder: Number(msg.payload?.join_order || prev.length + 1) }]);
+          setMembers((prev) => {
+            if (prev.some((m) => m.guestID === msg.guest_id)) return prev;
+            return [...prev, { guestID: msg.guest_id!, displayName: String(msg.payload?.display_name || "Guest"), joinOrder: Number(msg.payload?.join_order || prev.length + 1) }].sort((a, b) => a.joinOrder - b.joinOrder);
+          });
         }
         if (msg.type === "room.host.changed") {
           setHostGuestID(String(msg.payload?.host_guest_id || ""));
@@ -80,22 +82,19 @@ export function RoomPage() {
           setMembers((prev) => prev.filter((m) => m.guestID !== msg.guest_id));
         }
         if (msg.type === "chat.message.created") {
-          setMessages((prev) => [...prev, { id: crypto.randomUUID(), guest: msg.guest_id || "", text: String(msg.payload?.text || ""), image: msg.payload?.image_url as string | undefined }]);
+          const eventID = String(msg.payload?.event_id || `${msg.seq || ""}:${msg.guest_id || ""}`);
+          if (messageEventIDs.current.has(eventID)) return;
+          messageEventIDs.current.add(eventID);
+          setMessages((prev) => [...prev, { id: crypto.randomUUID(), eventID, guest: msg.guest_id || "", text: String(msg.payload?.text || ""), image: msg.payload?.image_url as string | undefined }]);
         }
-        if (msg.type === "signal.offer") {
-          if ((msg.guest_id || "") === "sfu") {
-            void rtcRef.current?.onOffer(msg.payload?.sdp as RTCSessionDescriptionInit);
-          }
+        if (msg.type === "signal.offer" && (msg.guest_id || "") === "sfu") {
+          void rtcRef.current?.onOffer(msg.payload?.sdp as RTCSessionDescriptionInit);
         }
-        if (msg.type === "signal.answer") {
-          if ((msg.guest_id || "") === "sfu") {
-            void rtcRef.current?.onAnswer(msg.payload?.sdp as RTCSessionDescriptionInit);
-          }
+        if (msg.type === "signal.answer" && (msg.guest_id || "") === "sfu") {
+          void rtcRef.current?.onAnswer(msg.payload?.sdp as RTCSessionDescriptionInit);
         }
-        if (msg.type === "signal.ice") {
-          if ((msg.guest_id || "") === "sfu") {
-            void rtcRef.current?.onIce(msg.payload?.candidate as RTCIceCandidateInit);
-          }
+        if (msg.type === "signal.ice" && (msg.guest_id || "") === "sfu") {
+          void rtcRef.current?.onIce(msg.payload?.candidate as RTCIceCandidateInit);
         }
         if (msg.type === "room.closed" || msg.type === "room.closing") {
           navigate("/");
@@ -125,7 +124,7 @@ export function RoomPage() {
       }
       if (mainVideoRef.current && !mainVideoRef.current.srcObject) {
         mainVideoRef.current.srcObject = stream;
-        mainVideoRef.current.play().catch(() => undefined);
+        void mainVideoRef.current.play().catch(() => undefined);
       }
     });
     rtcRef.current = rtc;
@@ -179,16 +178,14 @@ export function RoomPage() {
 
   const sendText = () => {
     if (!chatInput.trim()) return;
-    wsRef.current?.send({ type: "chat.message.created", payload: { text: chatInput.trim() } });
-    setMessages((prev) => [...prev, { id: crypto.randomUUID(), guest: meGuestID, text: chatInput.trim() }]);
+    wsRef.current?.send({ type: "chat.message.created", payload: { event_id: crypto.randomUUID(), text: chatInput.trim() } });
     setChatInput("");
   };
 
   const sendImage = async (file: File) => {
     const p = await presign(token, file.name, file.type);
     await fetch(p.upload_url, { method: "PUT", body: file, headers: { "Content-Type": file.type } });
-    wsRef.current?.send({ type: "chat.message.created", payload: { text: "", image_url: p.public_url } });
-    setMessages((prev) => [...prev, { id: crypto.randomUUID(), guest: meGuestID, image: p.public_url }]);
+    wsRef.current?.send({ type: "chat.message.created", payload: { event_id: crypto.randomUUID(), text: "", image_url: p.public_url } });
   };
 
   const startScreen = async () => {
@@ -205,6 +202,15 @@ export function RoomPage() {
     wsRef.current?.send({ type: "media.screen.stopped", payload: {} });
   };
 
+  const restartScreen = async () => {
+    const stream = await rtcRef.current?.restartScreen(true);
+    if (stream && mainVideoRef.current) {
+      mainVideoRef.current.srcObject = stream;
+      void mainVideoRef.current.play();
+    }
+    wsRef.current?.send({ type: "media.screen.started", payload: {} });
+  };
+
   const toggleCam = async () => {
     await rtcRef.current?.enableCam();
     wsRef.current?.send({ type: "media.track.updated", payload: { kind: "video", enabled: true } });
@@ -219,33 +225,36 @@ export function RoomPage() {
   const memberLabel = useMemo(() => new Map(members.map((m) => [m.guestID, m.displayName])), [members]);
 
   return (
-    <main className="room-page">
+    <main className={expanded ? "room-page room-page-expanded" : "room-page"}>
       <section className={expanded ? "stream-panel expanded" : "stream-panel"}>
-        <div className="room-code-badge">Code: {roomCode}</div>
-        <video ref={mainVideoRef} className="stream-video" autoPlay playsInline controls />
+        <div className="room-code-badge">Код: {roomCode}</div>
+        <video ref={mainVideoRef} className="stream-video" autoPlay playsInline />
         <button className="expand-btn" onClick={() => setExpanded((v) => !v)}>
-          {expanded ? "Collapse" : "Expand"}
+          {expanded ? "Свернуть" : "Развернуть"}
         </button>
       </section>
 
       <aside className="side-panel">
         <div className="menu-box">
           <button className="menu-toggle" onClick={() => setMenuOpen((v) => !v)}>
-            Menu
+            Меню
           </button>
           {menuOpen && (
             <div className="menu-pop">
               <button onClick={() => navigator.clipboard.writeText(inviteLink)}>
-                <Copy size={16} /> Copy link
+                <Copy size={16} /> Скопировать ссылку
               </button>
               <button onClick={startScreen}>
-                <MonitorUp size={16} /> Share screen
+                <MonitorUp size={16} /> Показать экран
               </button>
               <button onClick={stopScreen}>
-                <Power size={16} /> Stop screen
+                <Power size={16} /> Остановить экран
+              </button>
+              <button onClick={restartScreen}>
+                <RotateCcw size={16} /> Перезапустить экран
               </button>
               <button onClick={toggleCam}>
-                <Camera size={16} /> Enable webcam
+                <Camera size={16} /> Включить веб-камеру
               </button>
               <button
                 onMouseEnter={() => {
@@ -259,11 +268,11 @@ export function RoomPage() {
                 onMouseLeave={() => setRoomPasswordVisible(false)}
                 onClick={() => navigator.clipboard.writeText(roomPassword)}
               >
-                <KeyRound size={16} /> Room password: {roomPasswordVisible ? roomPassword : "••••••"}
+                <KeyRound size={16} /> Пароль комнаты: {roomPasswordVisible ? roomPassword : "••••••"}
               </button>
               {meIsHost && (
                 <button className="danger" onClick={close}>
-                  Close room
+                  Закрыть комнату
                 </button>
               )}
             </div>
@@ -277,14 +286,14 @@ export function RoomPage() {
           <select value={deviceId} onChange={(e) => void switchMic(e.target.value)}>
             {audioInputs.map((d) => (
               <option key={d.deviceId} value={d.deviceId}>
-                {d.label || "Microphone"}
+                {d.label || "Микрофон"}
               </option>
             ))}
           </select>
         </div>
 
         <div className="participants-box">
-          <h3>Participants</h3>
+          <h3>Участники</h3>
           <div className="participants-scroll">
             {members.map((m) => (
               <div key={m.guestID} className="participant-row">
@@ -312,17 +321,17 @@ export function RoomPage() {
         </div>
 
         <div className="chat-box">
-          <h3>Chat</h3>
+          <h3>Чат</h3>
           <div className="messages">
             {messages.map((m) => (
               <div className="message" key={m.id}>
-                <b>{memberLabel.get(m.guest) || "You"}:</b> {m.text}
+                <b>{memberLabel.get(m.guest) || "Вы"}:</b> {m.text}
                 {m.image && <img src={m.image} alt="attachment" />}
               </div>
             ))}
           </div>
           <div className="chat-controls">
-            <input value={chatInput} onChange={(e) => setChatInput(e.target.value)} placeholder="Message" />
+            <input value={chatInput} onChange={(e) => setChatInput(e.target.value)} placeholder="Сообщение" />
             <input
               type="file"
               accept="image/*"
@@ -331,7 +340,7 @@ export function RoomPage() {
                 if (f) void sendImage(f);
               }}
             />
-            <button onClick={sendText}>Send</button>
+            <button onClick={sendText}>Отправить</button>
           </div>
         </div>
       </aside>

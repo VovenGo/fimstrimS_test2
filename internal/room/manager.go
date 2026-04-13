@@ -18,7 +18,10 @@ var (
 	ErrMemberNotFound   = errors.New("member not found")
 	ErrAlreadyClosed    = errors.New("room already closed")
 	ErrRoomCodeConflict = errors.New("room code conflict")
+	ErrRoomFull         = errors.New("room is full")
 )
+
+const MaxMembers = 10
 
 type ActiveRoom struct {
 	ID            string
@@ -104,6 +107,9 @@ func (m *Manager) JoinRoom(code, displayName, roomPass string) (*ActiveRoom, *Me
 	}
 	if bcrypt.CompareHashAndPassword([]byte(room.RoomPassHash), []byte(roomPass)) != nil {
 		return nil, nil, ErrWrongRoomPass
+	}
+	if len(room.Members) >= MaxMembers {
+		return nil, nil, ErrRoomFull
 	}
 	room.JoinCounter++
 	member := &Member{

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -22,7 +23,6 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/cors"
 	"github.com/go-chi/render"
-	"github.com/google/uuid"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -75,7 +75,11 @@ func NewServer(cfg config.Config, st *store.Store, rm *room.Manager, ps *presenc
 				GuestID:  guestID,
 			})
 			if isEmpty {
-				_ = s.store.CloseRoom(context.Background(), updated.ID)
+				if s.store != nil {
+					if err := s.store.CloseRoom(context.Background(), updated.ID); err != nil {
+						log.Printf("store close room failed: %v", err)
+					}
+				}
 				s.metrics.IncRoomsClosed()
 				s.hub.Broadcast(context.Background(), roomCode, realtime.Envelope{Type: "room.closed", RoomCode: roomCode})
 				s.hub.CloseRoom(roomCode)
@@ -96,12 +100,22 @@ func NewServer(cfg config.Config, st *store.Store, rm *room.Manager, ps *presenc
 	}, func(roomCode, guestID string) {
 		s.metrics.IncWSConnected()
 		s.metrics.TrackConnect(roomCode)
-	}, func(roomCode, guestID string) {
+	}, func(roomCode, guestID, resumeToken string, lastSeq int64) (bool, string) {
+		if !s.presence.ConsumeResumeToken(context.Background(), roomCode, guestID, resumeToken) {
+			return false, ""
+		}
 		s.metrics.IncWSResumeEvents()
 		s.metrics.TrackResume(roomCode)
+		newToken, err := s.presence.IssueResumeToken(context.Background(), roomCode, guestID)
+		if err != nil {
+			log.Printf("issue resume token failed: %v", err)
+			return false, ""
+		}
+		_ = lastSeq
+		return true, newToken
 	}, func(roomCode, guestID string, replayed int, gap int64) {
 		s.metrics.AddWSReplay(replayed, gap)
-	})
+	}, cfg.AllowedOrigins)
 	return s
 }
 
@@ -231,8 +245,14 @@ func (s *Server) createRoom(w http.ResponseWriter, r *http.Request) {
 		render.JSON(w, r, map[string]any{"error": err.Error()})
 		return
 	}
-	_ = s.store.CreateRoom(r.Context(), store.RoomRecord{ID: roomState.ID, Code: roomState.Code, HostGuestID: roomState.HostGuestID, RoomPasswordH: roomState.RoomPassHash, CreatedAt: roomState.CreatedAt, LastActivityAt: roomState.CreatedAt})
-	_ = s.store.AddMember(r.Context(), store.MemberRecord{ID: member.MemberID, RoomID: roomState.ID, GuestID: member.GuestID, DisplayName: member.DisplayName, JoinedAt: time.Now().UTC(), JoinOrder: member.JoinOrder})
+	if s.store != nil {
+		if err := s.store.CreateRoom(r.Context(), store.RoomRecord{ID: roomState.ID, Code: roomState.Code, HostGuestID: roomState.HostGuestID, RoomPasswordH: roomState.RoomPassHash, CreatedAt: roomState.CreatedAt, LastActivityAt: roomState.CreatedAt}); err != nil {
+			log.Printf("store create room failed: %v", err)
+		}
+		if err := s.store.AddMember(r.Context(), store.MemberRecord{ID: member.MemberID, RoomID: roomState.ID, GuestID: member.GuestID, DisplayName: member.DisplayName, JoinedAt: time.Now().UTC(), JoinOrder: member.JoinOrder}); err != nil {
+			log.Printf("store add member failed: %v", err)
+		}
+	}
 	s.metrics.IncRoomsCreated()
 	s.metrics.IncJoins()
 	token, _ := auth.SignSession(s.cfg.JWTSecret, roomState.Code, member.GuestID, member.DisplayName)
@@ -258,7 +278,11 @@ func (s *Server) joinRoom(w http.ResponseWriter, r *http.Request) {
 		render.JSON(w, r, map[string]any{"error": err.Error()})
 		return
 	}
-	_ = s.store.AddMember(r.Context(), store.MemberRecord{ID: member.MemberID, RoomID: roomState.ID, GuestID: member.GuestID, DisplayName: member.DisplayName, JoinedAt: time.Now().UTC(), JoinOrder: member.JoinOrder})
+	if s.store != nil {
+		if err := s.store.AddMember(r.Context(), store.MemberRecord{ID: member.MemberID, RoomID: roomState.ID, GuestID: member.GuestID, DisplayName: member.DisplayName, JoinedAt: time.Now().UTC(), JoinOrder: member.JoinOrder}); err != nil {
+			log.Printf("store add member failed: %v", err)
+		}
+	}
 	s.metrics.IncJoins()
 	token, _ := auth.SignSession(s.cfg.JWTSecret, roomState.Code, member.GuestID, member.DisplayName)
 	s.hub.Broadcast(r.Context(), roomState.Code, realtime.Envelope{Type: "room.member.joined", RoomCode: roomState.Code, GuestID: member.GuestID, Payload: map[string]any{"display_name": member.DisplayName, "join_order": member.JoinOrder}})
@@ -285,7 +309,11 @@ func (s *Server) leaveRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if isEmpty {
-		_ = s.store.CloseRoom(r.Context(), roomState.ID)
+		if s.store != nil {
+			if err := s.store.CloseRoom(r.Context(), roomState.ID); err != nil {
+				log.Printf("store close room failed: %v", err)
+			}
+		}
 		s.metrics.IncRoomsClosed()
 		s.media.RemovePeer(code, claims.GuestID)
 		s.hub.Broadcast(r.Context(), code, realtime.Envelope{Type: "room.closed", RoomCode: code})
@@ -294,11 +322,16 @@ func (s *Server) leaveRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.metrics.IncLeaves()
+	s.hub.Broadcast(r.Context(), code, realtime.Envelope{Type: "room.member.left", RoomCode: code, GuestID: claims.GuestID})
 	s.media.RemovePeer(code, claims.GuestID)
 	if wasHost {
 		s.hub.Broadcast(r.Context(), code, realtime.Envelope{Type: "room.host.changed", RoomCode: code, Payload: map[string]any{"host_guest_id": roomState.HostGuestID}})
 	}
-	_ = s.store.TouchRoom(r.Context(), roomState.ID)
+	if s.store != nil {
+		if err := s.store.TouchRoom(r.Context(), roomState.ID); err != nil {
+			log.Printf("store touch room failed: %v", err)
+		}
+	}
 	render.JSON(w, r, map[string]any{"ok": true})
 }
 
@@ -310,13 +343,22 @@ func (s *Server) closeRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	code := strings.ToUpper(chi.URLParam(r, "code"))
+	if claims.RoomCode != code {
+		render.Status(r, http.StatusForbidden)
+		render.JSON(w, r, map[string]any{"error": "forbidden"})
+		return
+	}
 	roomState, err := s.rooms.CloseRoom(code, claims.GuestID)
 	if err != nil {
 		render.Status(r, http.StatusForbidden)
 		render.JSON(w, r, map[string]any{"error": err.Error()})
 		return
 	}
-	_ = s.store.CloseRoom(r.Context(), roomState.ID)
+	if s.store != nil {
+		if err := s.store.CloseRoom(r.Context(), roomState.ID); err != nil {
+			log.Printf("store close room failed: %v", err)
+		}
+	}
 	s.metrics.IncRoomsClosed()
 	for _, m := range roomState.Members {
 		s.media.RemovePeer(code, m.GuestID)
@@ -440,7 +482,11 @@ func (s *Server) ws(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
-	_, _, _ = s.rooms.Reconnect(claims.RoomCode, claims.GuestID)
+	_, _, err = s.rooms.Reconnect(claims.RoomCode, claims.GuestID)
+	if err != nil {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
 	key := claims.RoomCode + ":" + claims.GuestID
 	s.discMu.Lock()
 	if t := s.discTimers[key]; t != nil {
@@ -448,10 +494,17 @@ func (s *Server) ws(w http.ResponseWriter, r *http.Request) {
 		delete(s.discTimers, key)
 	}
 	s.discMu.Unlock()
-	resume := uuid.NewString()
-	_ = s.presence.SetResumeToken(context.Background(), claims.RoomCode, claims.GuestID, resume)
-	_ = s.store.AddRoomEvent(r.Context(), rm.ID, "ws_connected", map[string]any{"guest_id": claims.GuestID})
-	if err := s.hub.ServeWS(w, r, claims.RoomCode, claims.GuestID); err != nil {
+	resume, err := s.presence.IssueResumeToken(context.Background(), claims.RoomCode, claims.GuestID)
+	if err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if s.store != nil {
+		if err := s.store.AddRoomEvent(r.Context(), rm.ID, "ws_connected", map[string]any{"guest_id": claims.GuestID}); err != nil {
+			log.Printf("store add room event failed: %v", err)
+		}
+	}
+	if err := s.hub.ServeWS(w, r, claims.RoomCode, claims.GuestID, map[string]any{"resume_token": resume}); err != nil {
 		return
 	}
 }

@@ -12,6 +12,7 @@ type Config struct {
 	ServicePasswordHash  string
 	ServicePasswordRaw   string
 	JWTSecret            string
+	EnablePersistence    bool
 	PostgresDSN          string
 	RedisAddr            string
 	MinIOEndpoint        string
@@ -30,6 +31,7 @@ func Load() (Config, error) {
 		ServicePasswordHash:  os.Getenv("SERVICE_PASSWORD_HASH"),
 		ServicePasswordRaw:   os.Getenv("SERVICE_PASSWORD_RAW"),
 		JWTSecret:            getEnv("JWT_SECRET", "dev-secret-change-me"),
+		EnablePersistence:    getBoolEnv("ENABLE_PERSISTENCE", false),
 		PostgresDSN:          getEnv("POSTGRES_DSN", "postgres://postgres:postgres@localhost:5432/fimstrims?sslmode=disable"),
 		RedisAddr:            getEnv("REDIS_ADDR", "localhost:6379"),
 		MinIOEndpoint:        getEnv("MINIO_ENDPOINT", "localhost:9000"),
@@ -64,4 +66,19 @@ func getIntEnv(key string, def int) int {
 		return def
 	}
 	return i
+}
+
+func getBoolEnv(key string, def bool) bool {
+	v := os.Getenv(key)
+	if v == "" {
+		return def
+	}
+	switch v {
+	case "1", "true", "TRUE", "yes", "YES", "on", "ON":
+		return true
+	case "0", "false", "FALSE", "no", "NO", "off", "OFF":
+		return false
+	default:
+		return def
+	}
 }

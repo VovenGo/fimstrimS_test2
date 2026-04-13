@@ -1,27 +1,21 @@
-# fimstrims
+п»ї# fimstrims
 
-`fimstrims` — приватные временные комнаты для совместного просмотра, голосового общения, веб-камер и чата.
+`fimstrims` вЂ” РїСЂРёРІР°С‚РЅС‹Рµ РІСЂРµРјРµРЅРЅС‹Рµ РєРѕРјРЅР°С‚С‹ РґР»СЏ СЃРѕРІРјРµСЃС‚РЅРѕРіРѕ РїСЂРѕСЃРјРѕС‚СЂР°, Р°СѓРґРёРѕ-С‡Р°С‚Р°, РІРµР±-РєР°РјРµСЂ Рё РґРµРјРѕРЅСЃС‚СЂР°С†РёРё СЌРєСЂР°РЅР°.
 
-## Что уже реализовано (Stage 1 baseline)
-- Create/Join flow с полями: имя, пароль комнаты, пароль сервиса.
-- Комнаты до 10 участников, host handover по порядку входа.
-- WebSocket realtime: presence, чат-события, media/signaling relay, heartbeat/ping-pong.
-- Grace disconnect: кратковременный обрыв WS не выкидывает сразу из комнаты.
-- WebRTC transport на клиенте (mesh + TURN fallback через coturn).
-- Screen share start/stop/restart, webcam, voice chat, переключение микрофона через `replaceTrack`.
-- Чат: текст + фото/скрины через presigned upload (MinIO/S3-compatible).
-- Локальный микшер громкости пользователей: `0%..200%`, по умолчанию `100%`.
+## РЎС‚Р°С‚СѓСЃ MVP
+- РљРѕРјРЅР°С‚С‹ РґРѕ `10` СѓС‡Р°СЃС‚РЅРёРєРѕРІ.
+- Host handover РїРѕ РїРѕСЂСЏРґРєСѓ РІС…РѕРґР°.
+- Р­С„РµРјРµСЂРЅР°СЏ РјРѕРґРµР»СЊ: СЃРѕСЃС‚РѕСЏРЅРёРµ РєРѕРјРЅР°С‚С‹ Рё С‡Р°С‚Р° Р¶РёРІС‘С‚ С‚РѕР»СЊРєРѕ РІРѕ РІСЂРµРјСЏ СЃРµСЃСЃРёРё.
+- Realtime С‡РµСЂРµР· `WebSocket` (presence/control/chat/signaling).
+- Media С‡РµСЂРµР· `WebRTC` + `TURN` (coturn).
+- Р›РѕРєР°Р»СЊРЅС‹Р№ РјРёРєС€РµСЂ РіСЂРѕРјРєРѕСЃС‚Рё СѓС‡Р°СЃС‚РЅРёРєРѕРІ `0..200%` (РґРµС„РѕР»С‚ `100%`).
+- Р—Р°РіСЂСѓР·РєР° РёР·РѕР±СЂР°Р¶РµРЅРёР№ РІ С‡Р°С‚ С‡РµСЂРµР· presigned upload (`MinIO/S3-compatible`).
 
-## Архитектура
+## РђСЂС…РёС‚РµРєС‚СѓСЂР°
 - Backend: Go (`cmd/api`) + REST + WS.
-- Storage: PostgreSQL (основные сущности), Redis (presence/resume), MinIO (вложения чата).
-- Realtime: gorilla/websocket + event envelopes.
-- Media: WebRTC (browser peers), signaling оркестрируется Go backend.
-- NAT traversal: coturn.
-
-## Сущности
-- `guests`, `rooms`, `room_members`, `host_sessions`
-- `messages`, `message_attachments`, `room_events`
+- Presence/Resume: Redis (`resume_token` СЃ TTL Рё РѕРґРЅРѕСЂР°Р·РѕРІРѕР№ РІР°Р»РёРґР°С†РёРµР№).
+- Media-plane: Pion/WebRTC SFU orchestration.
+- Optional persistence: PostgreSQL (РѕС‚РєР»СЋС‡РµРЅРѕ РїРѕ СѓРјРѕР»С‡Р°РЅРёСЋ РІ MVP).
 
 ## API (high-level)
 - `POST /api/v1/rooms`
@@ -30,26 +24,31 @@
 - `POST /api/v1/rooms/{code}/close`
 - `GET /api/v1/rooms/{code}/invite`
 - `GET /api/v1/rooms/{code}/state`
+- `GET /api/v1/rooms/{code}/password` (С‚РѕР»СЊРєРѕ СѓС‡Р°СЃС‚РЅРёРє РєРѕРјРЅР°С‚С‹)
 - `POST /api/v1/uploads/presign`
 - `GET /ws?token=...`
 
-## Быстрый старт
-1. Скопируйте `.env.example` в `.env`.
-2. Запустите `docker compose up --build`.
-3. Примените миграцию: `make migrate-up`.
-4. Откройте `http://localhost:5173`.
+### WS resume contract
+- РџРѕСЃР»Рµ РїРѕРґРєР»СЋС‡РµРЅРёСЏ СЃРµСЂРІРµСЂ РѕС‚РїСЂР°РІР»СЏРµС‚ `server.welcome` СЃ `resume_token`.
+- Р”Р»СЏ РІРѕР·РѕР±РЅРѕРІР»РµРЅРёСЏ РєР»РёРµРЅС‚ С€Р»С‘С‚ `client.resume` СЃ `last_seq` Рё `resume_token`.
+- РЎРµСЂРІРµСЂ РѕС‚РІРµС‡Р°РµС‚ `room.resume.accepted` РёР»Рё `room.resume.rejected`.
 
-## Пароль сервиса (MVP)
-`7F!mS#2026::Aq9vLx@3tR$uK8nP2zD5hM1wY^cJ4bG`
+## Р‘С‹СЃС‚СЂС‹Р№ СЃС‚Р°СЂС‚
+1. РЎРєРѕРїРёСЂСѓР№С‚Рµ `.env.example` РІ `.env`.
+2. Р—Р°РїСѓСЃС‚РёС‚Рµ `docker compose up --build`.
+3. (РћРїС†РёРѕРЅР°Р»СЊРЅРѕ) РїСЂРёРјРµРЅРёС‚Рµ РјРёРіСЂР°С†РёСЋ: `make migrate-up`.
+4. РћС‚РєСЂРѕР№С‚Рµ `http://localhost:5173`.
 
-## Ограничения текущего baseline
-- В Stage 1 реализован WebRTC mesh (для pet/MVP), а не полноценный server-side SFU forwarding.
-- Для production-уровня при росте нагрузки следующий шаг: вынести media plane в отдельный Pion SFU layer и добавить более глубокие soak-тесты 5+ часов под packet-loss профилями.
+## РљР»СЋС‡РµРІС‹Рµ env
+- `SERVICE_PASSWORD_HASH` РёР»Рё `SERVICE_PASSWORD_RAW`.
+- `ENABLE_PERSISTENCE=false` вЂ” РґРµС„РѕР»С‚РЅС‹Р№ РїРѕР»РЅРѕСЃС‚СЊСЋ ephemeral СЂРµР¶РёРј.
+- `ROOM_DISCONNECT_GRACE_SECONDS=90`.
+- `ALLOWED_ORIGIN=http://localhost:5173`.
 
-## Тестирование
-- Unit: `go test ./...`
-- E2E smoke: 2-3 вкладки браузера + разные устройства mic/cam/screen.
+## РўРµСЃС‚РёСЂРѕРІР°РЅРёРµ
+- Backend unit: `go test ./...`
+- Soak smoke: `.github/workflows/soak-smoke.yml`
 
 ## CI/CD
-- GitHub Actions: lint/test/build backend + build frontend.
-- Docker images можно публиковать в Docker Hub через workflow release/tag.
+- GitHub Actions: backend test/build + frontend build.
+- Frontend pipeline РёСЃРїРѕР»СЊР·СѓРµС‚ `npm install` (Р±РµР· РѕР±СЏР·Р°С‚РµР»СЊРЅРѕРіРѕ lockfile).

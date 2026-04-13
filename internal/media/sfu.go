@@ -229,6 +229,10 @@ func (s *SFU) renegotiate(roomCode, guestID string) {
 		s.mu.Unlock()
 		return
 	}
+	if p.pc.SignalingState() != webrtc.SignalingStateStable {
+		s.mu.Unlock()
+		return
+	}
 	offer, err := p.pc.CreateOffer(nil)
 	if err != nil {
 		s.mu.Unlock()

@@ -9,6 +9,7 @@ import (
 	"math/rand"
 	"net/http"
 	"net/url"
+	"os"
 	"sync"
 	"time"
 
@@ -25,6 +26,7 @@ type clientSim struct {
 	token   string
 	baseWS  string
 	lastSeq int64
+	resume  string
 	mu      sync.Mutex
 	conn    *websocket.Conn
 }
@@ -32,7 +34,7 @@ type clientSim struct {
 func main() {
 	var (
 		baseURL   = flag.String("base", "http://localhost:8080", "api base")
-		servicePw = flag.String("service-pass", "7F!mS#2026::Aq9vLx@3tR$uK8nP2zD5hM1wY^cJ4bG", "service password")
+		servicePw = flag.String("service-pass", envOr("SERVICE_PASSWORD_RAW", "change-me-strong-service-password"), "service password")
 		roomPw    = flag.String("room-pass", "demo-room-pass", "room password")
 		clientsN  = flag.Int("clients", 5, "number of simulated clients")
 		duration  = flag.Duration("duration", 10*time.Minute, "test duration")
@@ -73,6 +75,13 @@ func main() {
 	log.Printf("simulation complete")
 }
 
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
 func (c *clientSim) run(stop <-chan time.Time) {
 	ticker := time.NewTicker(20 * time.Second)
 	reconnectTicker := time.NewTicker(time.Duration(30+rand.Intn(40)) * time.Second)
@@ -110,8 +119,11 @@ func (c *clientSim) connect() error {
 	last := c.lastSeq
 	c.mu.Unlock()
 
-	if last > 0 {
-		_ = c.send(map[string]any{"type": "client.resume", "payload": map[string]any{"last_seq": last}})
+	c.mu.Lock()
+	resume := c.resume
+	c.mu.Unlock()
+	if last > 0 && resume != "" {
+		_ = c.send(map[string]any{"type": "client.resume", "payload": map[string]any{"last_seq": last, "resume_token": resume}})
 	}
 
 	go c.readLoop(conn)
@@ -127,6 +139,15 @@ func (c *clientSim) readLoop(conn *websocket.Conn) {
 		}
 		var msg map[string]any
 		if json.Unmarshal(b, &msg) == nil {
+			if typ, _ := msg["type"].(string); typ == "server.welcome" || typ == "room.resume.accepted" {
+				if payload, ok := msg["payload"].(map[string]any); ok {
+					if tok, ok := payload["resume_token"].(string); ok && tok != "" {
+						c.mu.Lock()
+						c.resume = tok
+						c.mu.Unlock()
+					}
+				}
+			}
 			if seqRaw, ok := msg["seq"].(float64); ok {
 				c.mu.Lock()
 				if int64(seqRaw) > c.lastSeq {

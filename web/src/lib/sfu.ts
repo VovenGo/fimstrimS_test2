@@ -98,6 +98,11 @@ export class SFURTC {
     await this.replaceTrack("video", cam);
   }
 
+  async restartScreen(withAudio: boolean) {
+    await this.stopScreen();
+    return this.startScreen(withAudio);
+  }
+
   async onOffer(sdp: RTCSessionDescriptionInit) {
     await this.pc.setRemoteDescription(new RTCSessionDescription(sdp));
     const answer = await this.pc.createAnswer();
@@ -106,11 +111,16 @@ export class SFURTC {
   }
 
   async onAnswer(sdp: RTCSessionDescriptionInit) {
+    if (this.pc.signalingState === "stable") return;
     await this.pc.setRemoteDescription(new RTCSessionDescription(sdp));
   }
 
   async onIce(candidate: RTCIceCandidateInit) {
-    await this.pc.addIceCandidate(new RTCIceCandidate(candidate));
+    try {
+      await this.pc.addIceCandidate(new RTCIceCandidate(candidate));
+    } catch {
+      // Candidate can arrive before remote description during reconnect races.
+    }
   }
 
   close() {

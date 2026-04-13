@@ -34,15 +34,15 @@ export function InvitePage() {
     <main className="landing-bg">
       <section className="invite-card">
         <h1 className="invite-title no-select">fimstrims</h1>
-        <h2>Вход в комнату</h2>
-        <p>Код: <b>{code.toUpperCase()}</b> {hostName ? <> · Хост: <b>{hostName}</b></> : null}</p>
+        <h2>Р’С…РѕРґ РІ РєРѕРјРЅР°С‚Сѓ</h2>
+        <p>РљРѕРґ: <b>{code.toUpperCase()}</b> {hostName ? <> В· РҐРѕСЃС‚: <b>{hostName}</b></> : null}</p>
 
         <form className="auth-form" onSubmit={onSubmit}>
-          <label>Ваше имя<input value={name} onChange={(e) => setName(e.target.value)} required /></label>
-          <label>Пароль комнаты<input value={roomPassword} onChange={(e) => setRoomPassword(e.target.value)} type="password" required /></label>
-          <label>Пароль сервиса<input value={servicePassword} onChange={(e) => setServicePassword(e.target.value)} type="password" required /></label>
+          <label>Р’Р°С€Рµ РёРјСЏ<input value={name} onChange={(e) => setName(e.target.value)} required /></label>
+          <label>РџР°СЂРѕР»СЊ РєРѕРјРЅР°С‚С‹<input value={roomPassword} onChange={(e) => setRoomPassword(e.target.value)} type="password" required /></label>
+          <label>РџР°СЂРѕР»СЊ СЃРµСЂРІРёСЃР°<input value={servicePassword} onChange={(e) => setServicePassword(e.target.value)} type="password" required /></label>
           {error && <div className="error">{error}</div>}
-          <button className="primary">Войти в комнату</button>
+          <button className="primary">Р’РѕР№С‚Рё РІ РєРѕРјРЅР°С‚Сѓ</button>
         </form>
       </section>
     </main>

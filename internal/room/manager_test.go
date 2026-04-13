@@ -32,3 +32,19 @@ func TestHostTransfer(t *testing.T) {
 		t.Fatalf("expected room closed")
 	}
 }
+
+func TestRoomMemberLimit(t *testing.T) {
+	m := NewManager(0)
+	r, _, err := m.CreateRoom("host", "pass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < MaxMembers-1; i++ {
+		if _, _, err := m.JoinRoom(r.Code, "u", "pass"); err != nil {
+			t.Fatalf("unexpected join error on idx=%d: %v", i, err)
+		}
+	}
+	if _, _, err := m.JoinRoom(r.Code, "overflow", "pass"); err != ErrRoomFull {
+		t.Fatalf("expected ErrRoomFull, got %v", err)
+	}
+}

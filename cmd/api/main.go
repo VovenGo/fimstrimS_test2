@@ -23,11 +23,16 @@ func main() {
 		log.Fatal(err)
 	}
 
-	st, err := store.New(cfg.PostgresDSN)
-	if err != nil {
-		log.Fatal(err)
+	var st *store.Store
+	if cfg.EnablePersistence {
+		st, err = store.New(cfg.PostgresDSN)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer st.Close()
+	} else {
+		log.Printf("persistence disabled, using fully ephemeral room/chat state")
 	}
-	defer st.Close()
 
 	pres := presence.New(cfg.RedisAddr)
 	if err := pres.Ping(context.Background()); err != nil {
